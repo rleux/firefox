@@ -63,6 +63,24 @@ impl RenderDevice {
             filter,
         )
     }
+    pub(super) fn schedule_mipmaps(&mut self, image: Arc<Image>) {
+        if image.levels.len() > 1
+            && !self.pending_mipmaps.iter().any(|old| Arc::ptr_eq(&old.raw, &image.raw))
+        {
+            self.pending_mipmaps.push(image);
+        }
+    }
+
+    pub(super) fn flush_mipmaps(&mut self) -> Result<()> {
+        if self.pending_mipmaps.is_empty() { return Ok(()); }
+        let mut pending = std::mem::take(&mut self.pending_mipmaps);
+        for image in pending.drain(..) {
+            self.generate_mipmaps(&image)?;
+        }
+        self.pending_mipmaps = pending;
+        Ok(())
+    }
+
     pub(super) fn generate_mipmaps(&mut self, image: &Arc<Image>) -> Result<()> {
         for level in 1..image.levels.len() as u32 {
             let rect = |level| {
@@ -104,7 +122,7 @@ impl RenderDevice {
             .descriptor()
             .mip_level_size(target_level)
             .ok_or("Invalid destination mip")?;
-        let Some(x) = clip_source_axis(
+        let Some(mut x) = clip_source_axis(
             [source_rect.min.x, source_rect.max.x],
             [target_rect.min.x, target_rect.max.x],
             ss.width,
@@ -112,7 +130,7 @@ impl RenderDevice {
         ) else {
             return Ok(());
         };
-        let Some(y) = clip_source_axis(
+        let Some(mut y) = clip_source_axis(
             [source_rect.min.y, source_rect.max.y],
             [target_rect.min.y, target_rect.max.y],
             ss.height,
@@ -120,33 +138,60 @@ impl RenderDevice {
         ) else {
             return Ok(());
         };
-        if Arc::ptr_eq(&source.raw, &target.raw) && source_level == target_level {
+        let copy = source.format() == target.format()
+            && source.raw.descriptor().usage.contains(wgt::TextureUsages::COPY_SRC)
+            && target.raw.descriptor().usage.contains(wgt::TextureUsages::COPY_DST)
+            && source.raw.descriptor().sample_count == 1
+            && target.raw.descriptor().sample_count == 1
+            && source_rect.size() == target_rect.size()
+            && source_rect.width() > 0 && source_rect.height() > 0;
+        let feedback = Arc::ptr_eq(&source.raw, &target.raw) && source_level == target_level;
+        if feedback {
+            // Linear sampling needs one neighboring texel beyond the requested region.
+            let padding = if !copy && filter == TextureFilter::Linear { 1 } else { 0 };
+            let left = ((x[0].min(x[1]).floor() as i32) - padding).max(0) as u32;
+            let top = ((y[0].min(y[1]).floor() as i32) - padding).max(0) as u32;
+            let right = ((x[0].max(x[1]).ceil() as i32) + padding).min(ss.width as i32) as u32;
+            let bottom = ((y[0].max(y[1]).ceil() as i32) + padding).min(ss.height as i32) as u32;
+            let size = wgt::Extent3d { width: right - left, height: bottom - top, depth_or_array_layers: 1 };
             let scratch = Image::new(
-                &self.owner,
-                ss.width,
-                ss.height,
-                source.format(),
-                TextureFilter::Nearest,
-                false,
+                &self.owner, size.width, size.height, source.format(), TextureFilter::Nearest, false,
             )?;
             let encoder = self.commands()?;
             encoder.copy_texture_to_texture(
                 &wgt::TexelCopyTextureInfo {
-                    texture: source.raw.clone(),
-                    mip_level: source_level,
-                    origin: wgt::Origin3d::ZERO,
+                    texture: source.raw.clone(), mip_level: source_level,
+                    origin: wgt::Origin3d { x: left, y: top, z: 0 }, aspect: wgt::TextureAspect::All,
+                },
+                &wgt::TexelCopyTextureInfo {
+                    texture: scratch.raw.clone(), mip_level: 0,
+                    origin: wgt::Origin3d::ZERO, aspect: wgt::TextureAspect::All,
+                },
+                &size,
+            );
+            x[0] -= left as f32; x[1] -= left as f32;
+            y[0] -= top as f32; y[1] -= top as f32;
+            source = scratch;
+            source_level = 0;
+        }
+        if copy {
+            self.commands()?.copy_texture_to_texture(
+                &wgt::TexelCopyTextureInfo {
+                    texture: source.raw.clone(), mip_level: source_level,
+                    origin: wgt::Origin3d { x: x[0] as u32, y: y[0] as u32, z: 0 },
                     aspect: wgt::TextureAspect::All,
                 },
                 &wgt::TexelCopyTextureInfo {
-                    texture: scratch.raw.clone(),
-                    mip_level: 0,
-                    origin: wgt::Origin3d::ZERO,
+                    texture: target.raw.clone(), mip_level: target_level,
+                    origin: wgt::Origin3d { x: x[2] as u32, y: y[2] as u32, z: 0 },
                     aspect: wgt::TextureAspect::All,
                 },
-                &ss,
+                &wgt::Extent3d {
+                    width: (x[3] - x[2]) as u32, height: (y[3] - y[2]) as u32,
+                    depth_or_array_layers: 1,
+                },
             );
-            source = scratch;
-            source_level = 0;
+            return Ok(());
         }
         let format = target.format();
         let pipeline = if let Some(pipeline) = self.blit_pipelines.get(&format) {
@@ -164,49 +209,29 @@ impl RenderDevice {
             self.blit_pipelines.insert(format, pipeline.clone());
             pipeline
         };
-        let matrix = projection(&Transform3D::ortho(
-            0.,
-            ts.width as f32,
-            0.,
-            ts.height as f32,
-            -1.,
-            1.,
-        ));
-        let uniform = self
-            .owner
-            .create_buffer_with_data(
-                "WR blit projection",
-                crate::device::as_bytes(&matrix),
-                wgt::BufferUsages::UNIFORM,
-            )
-            .map_err(|e| e.to_string())?;
-        let bindings = pipeline
-            .create_bindings(
-                Some(uniform),
-                &[(source.levels[source_level as usize].clone(), filter)],
-                &[],
-                &self.samplers,
-            )
-            .map_err(|e| e.to_string())?;
-        let instances = self
-            .owner
-            .create_buffer_with_data(
-                "WR blit instance",
-                crate::device::as_bytes(&[x[2], y[2], x[3], y[3], x[0], y[0], x[1], y[1], 1.]),
-                wgt::BufferUsages::VERTEX,
-            )
-            .map_err(|e| e.to_string())?;
+        let uniform = self.projections.get(&self.owner, &Transform3D::ortho(
+            0., ts.width as f32, 0., ts.height as f32, -1., 1.,
+        ))?;
+        let bindings = if feedback {
+            pipeline.create_bindings(Some(uniform),
+                &[(source.levels[source_level as usize].clone(), filter)], &[], &self.samplers)
+                .map_err(|e| e.to_string())?
+        } else {
+            self.bindings.get(&pipeline, Some(&uniform),
+                &[(Cow::Borrowed(&source.levels[source_level as usize]), filter)],
+                &self.samplers, self.frame.0)?
+        };
+        let instances = self.instances.append(
+            &self.owner, &mut self.instance_pool,
+            crate::device::as_bytes(&[x[2], y[2], x[3], y[3], x[0], y[0], x[1], y[1], 1.]),
+        )?;
         let full = DeviceIntRect::from_size(DeviceIntSize::new(ts.width as i32, ts.height as i32));
         let draw = Draw {
             pipeline,
             bindings,
             tile_textures: None,
             vertices: self.quad.clone(),
-            instances: Some(InstanceSlice {
-                buffer: instances,
-                offset: 0,
-                size: 36,
-            }),
+            instances: Some(instances),
             indices: Some((self.quad_indices.clone(), wgt::IndexFormat::Uint16)),
             first: 0,
             count: 6,

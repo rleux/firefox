@@ -382,9 +382,14 @@ impl wr::GpuBackend for RenderDevice {
         });
     }
     fn delete_texture(&mut self, mut texture: wr::Texture) {
+        let flushed = self.flush_mipmaps();
+        self.record_result(flushed);
         self.tiles.forget(texture.id);
-        if let Ok(view) = self.textures.sampled_view(&texture) {
-            self.bindings.forget_view(view);
+        if let Ok(image) = self.textures.borrow_image(&texture) {
+            self.bindings.forget_view(&image.sampled);
+            for view in &image.levels {
+                self.bindings.forget_view(view);
+            }
         }
         let result = self.textures.delete(&mut texture);
         self.record_result(result);
@@ -804,6 +809,7 @@ impl wr::GpuBackend for RenderDevice {
         self.instances = InstanceArena::default();
         self.bindings = BindingCache::default();
         self.projections = ProjectionCache::default();
+        self.pending_mipmaps.clear();
         self.tiles = TileCache::default();
         self.primitives = PrimitivePipelines::default();
         self.skipped_pass = false;

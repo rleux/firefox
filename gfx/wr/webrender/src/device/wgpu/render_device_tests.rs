@@ -798,9 +798,18 @@ fn native_backend_generates_mips_and_uses_scratch_for_attachment_feedback() {
     let bytes: Vec<_> = (0..4)
         .flat_map(|y| (0..4).flat_map(move |x| colors[(y / 2) * 2 + x / 2]))
         .collect();
-    native.upload_texture_immediate(&texture, &bytes).unwrap();
+    for row in [0, 2] {
+        native.upload_texture_region(
+            &texture,
+            DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(0, row), DeviceIntSize::new(4, 2)),
+            None, None, &bytes[row as usize * 16..(row as usize + 2) * 16],
+        ).unwrap();
+    }
+    assert_eq!(native.pending_mipmaps.len(), 1);
+    assert!(native.instances.pages.is_empty());
     let image = native.textures.image(&texture).unwrap();
     let read = |native: &mut RenderDevice, level, width| {
+        native.flush_pass(StoreOp::Store).unwrap();
         let encoder = native.commands().unwrap();
         let readback = owner
             .encode_readback(
@@ -1332,4 +1341,81 @@ fn instance_ranges_remain_disjoint_across_render_passes() {
     assert_eq!(pixels(&mut wrapped, size),
         [255u8, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255].repeat(2));
     wrapped.deinit();
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn cropped_feedback_blits_match_distinct_source() {
+    let owner = Arc::new(device());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut native = RenderDevice::new(owner.clone()).unwrap();
+    native.begin_frame().unwrap();
+    let size = DeviceIntSize::new(8, 6);
+    let full = DeviceIntRect::from_size(size);
+    let rect = |x0, y0, x1, y1| DeviceIntRect::new(
+        DeviceIntPoint::new(x0, y0), DeviceIntPoint::new(x1, y1));
+    let bytes: Vec<u8> = (0..6).flat_map(|y| (0..8)
+        .flat_map(move |x| [x * 31, y * 41, (x + y) * 17, 255])).collect();
+    for (index, (src, dst, filter)) in [
+        (rect(1, 1, 6, 4), rect(2, 2, 7, 5), TextureFilter::Linear),
+        (rect(-2, 1, 4, 5), rect(0, -1, 6, 3), TextureFilter::Nearest),
+        (rect(0, 0, 3, 3), rect(2, 1, 7, 5), TextureFilter::Linear),
+        (rect(6, 5, 1, 1), rect(-1, 0, 7, 5), TextureFilter::Linear),
+    ].iter().copied().enumerate() {
+        let images: Vec<_> = (0..3).map(|_| Image::new(&owner, 8, 6,
+            wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, true).unwrap()).collect();
+        let encoder = native.commands().unwrap();
+        for image in &images {
+            owner.upload_texture(&encoder, &image.raw, 0, full, &bytes, None, 0, None).unwrap();
+        }
+        native.blit_level(images[0].clone(), 0, images[1].clone(), 0, src, dst, filter).unwrap();
+        native.blit_level(images[2].clone(), 0, images[2].clone(), 0, src, dst, filter).unwrap();
+        if index < 2 {
+            assert!(native.instances.pages.is_empty(), "copy-only blit allocated draw instances");
+        }
+        let readbacks: Vec<_> = images[1..].iter().map(|image|
+            owner.encode_readback(&encoder, &image.raw, 0, full, Some(ImageFormat::RGBA8)).unwrap()
+        ).collect();
+        let submitted = native.submit().unwrap();
+        let pixels: Vec<_> = readbacks.into_iter().map(|readback|
+            readback.map(&owner, submitted).unwrap().wait(&owner).unwrap()
+        ).collect();
+        assert!(pixels[0].iter().zip(&pixels[1]).all(|(a, b)| a.abs_diff(*b) <= 1),
+            "feedback blit case {}", index);
+    }
+    native.end_frame().unwrap();
+    GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn equal_size_blit_falls_back_when_target_has_no_copy_usage() {
+    let owner = Arc::new(device());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut native = RenderDevice::new(owner.clone()).unwrap();
+    native.begin_frame().unwrap();
+    let source = Image::new(&owner, 2, 2, wgt::TextureFormat::Rgba8Unorm,
+        TextureFilter::Nearest, false).unwrap();
+    let target = Image::from_surface(owner.create_texture(&core::resource::TextureDescriptor {
+        label: None,
+        size: wgt::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgt::TextureDimension::D2,
+        format: wgt::TextureFormat::Rgba8Unorm,
+        usage: wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
+        view_formats: vec![],
+    }).unwrap());
+    let rect = DeviceIntRect::from_size(DeviceIntSize::new(2, 2));
+    let encoder = native.commands().unwrap();
+    owner.upload_texture(&encoder, &source.raw, 0, rect,
+        &[255, 0, 0, 255].repeat(4), None, 0, None).unwrap();
+    native.blit_level(source, 0, target.clone(), 0, rect, rect, TextureFilter::Nearest).unwrap();
+    assert!(!native.instances.pages.is_empty());
+    let readback = owner.encode_readback(&encoder, &target.raw, 0, rect, Some(ImageFormat::RGBA8)).unwrap();
+    let submitted = native.end_frame().unwrap();
+    assert_eq!(readback.map(&owner, submitted).unwrap().wait(&owner).unwrap(),
+        [255u8, 0, 0, 255].repeat(4));
+    GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
