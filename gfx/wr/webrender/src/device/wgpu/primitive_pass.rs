@@ -172,7 +172,7 @@ impl RenderDevice {
             drop(textures);
             let pass = self.pass.as_mut().unwrap();
             for instances in batch.instances.chunks(inputs.max_instances) {
-                let data = pass.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
+                let data = self.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
                 pass.pending.push(Draw {
                     pipeline: pipeline.clone(),
                     bindings: bindings.clone(),

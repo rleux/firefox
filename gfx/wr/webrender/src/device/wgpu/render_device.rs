@@ -67,39 +67,54 @@ struct InstanceSlice {
     size: u64,
 }
 
-struct MappedInstancePage {
+struct InstancePage {
     buffer: Arc<core::resource::Buffer>,
-    ready: Arc<std::sync::atomic::AtomicU8>,
+    ready: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
 
-#[derive(Default)]
 struct InstancePool {
-    pending: Vec<Arc<core::resource::Buffer>>,
-    reusable: Vec<MappedInstancePage>,
+    pending: Vec<InstancePage>,
+    reusable: Vec<InstancePage>,
+    retained_bytes: u64,
+    max_bytes: u64,
+}
+
+impl Default for InstancePool {
+    fn default() -> Self {
+        Self { pending: Vec::new(), reusable: Vec::new(), retained_bytes: 0, max_bytes: 8 * 1024 * 1024 }
+    }
 }
 
 impl InstancePool {
     const MAX_PAGES: usize = 64;
 
-    fn take(&mut self, capacity: u64) -> Option<Arc<core::resource::Buffer>> {
-        self.reusable.retain(|p| p.ready.load(Ordering::Acquire) != 2);
-        let index = self.reusable.iter().position(|p| {
-            p.buffer.size() == capacity && p.ready.load(Ordering::Acquire) == 1
-        })?;
-        Some(self.reusable.swap_remove(index).buffer)
+    fn take(&mut self, capacity: u64) -> Option<InstancePage> {
+        let retained_bytes = &mut self.retained_bytes;
+        self.reusable.retain(|p| {
+            if p.ready.as_ref().unwrap().load(Ordering::Acquire) == 2 {
+                *retained_bytes -= p.buffer.size();
+                false
+            } else {
+                true
+            }
+        });
+        let index = self.reusable.iter().enumerate()
+            .filter(|(_, p)| p.buffer.size() >= capacity && p.ready.as_ref().unwrap().load(Ordering::Acquire) == 1)
+            .min_by_key(|(_, p)| p.buffer.size()).map(|(i, _)| i)?;
+        let page = self.reusable.swap_remove(index);
+        self.retained_bytes -= page.buffer.size();
+        Some(page)
     }
 
     fn submitted(&mut self) {
-        for buffer in self.pending.drain(..) {
-            if self.reusable.len() == Self::MAX_PAGES {
-                continue;
-            }
-            let ready = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        for page in self.pending.drain(..) {
+            let ready = page.ready.as_ref().unwrap();
+            ready.store(0, Ordering::Relaxed);
             let complete = ready.clone();
-            buffer.map_async(wgt::MapMode::Write, 0, None, Some(Box::new(move |result| {
+            page.buffer.map_async(wgt::MapMode::Write, 0, None, Some(Box::new(move |result| {
                 complete.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
             })));
-            self.reusable.push(MappedInstancePage { buffer, ready });
+            self.reusable.push(page);
         }
     }
 }
@@ -107,7 +122,7 @@ impl InstancePool {
 #[derive(Default)]
 // A page is writable again only after core completes its post-submission mapping.
 struct InstanceArena {
-    pages: Vec<Arc<core::resource::Buffer>>,
+    pages: Vec<InstancePage>,
     used: u64,
     next_size: u64,
     #[cfg(test)]
@@ -118,21 +133,34 @@ impl InstanceArena {
     const PAGE_SIZE: u64 = 16 * 1024;
 
     fn append(&mut self, owner: &Device, pool: &mut InstancePool, data: &[u8]) -> Result<InstanceSlice> {
-        let size = u64::try_from(data.len()).map_err(|e| e.to_string())?;
+        let mut slice = self.reserve(owner, pool, data.len() as u64, false)?;
+        {
+            let mapping = slice.buffer.get_mapped_range(slice.offset, Some(slice.size))
+                .map_err(|e| e.to_string())?;
+            mapping.write_slice().slice(..data.len()).copy_from_slice(data);
+        }
+        slice.size = data.len() as u64;
+        Ok(slice)
+    }
+
+    fn reserve(&mut self, owner: &Device, pool: &mut InstancePool, size: u64, upload: bool)
+        -> Result<InstanceSlice>
+    {
         let mapped_size = size
             .checked_add(wgt::COPY_BUFFER_ALIGNMENT - 1)
             .map(|n| n / wgt::COPY_BUFFER_ALIGNMENT * wgt::COPY_BUFFER_ALIGNMENT)
             .filter(|n| *n != 0 && *n <= owner.limits().max_buffer_size && *n <= isize::MAX as u64)
             .ok_or("Vulkan instance upload exceeds limits")?;
+        let alignment = if upload { u64::from(wgt::COPY_BYTES_PER_ROW_ALIGNMENT) } else { wgt::MAP_ALIGNMENT };
         let offset = self
             .used
-            .checked_add(wgt::MAP_ALIGNMENT - 1)
-            .map(|n| n / wgt::MAP_ALIGNMENT * wgt::MAP_ALIGNMENT)
+            .checked_add(alignment - 1)
+            .map(|n| n / alignment * alignment)
             .ok_or("Vulkan instance offset overflow")?;
         let fits = self.pages.last().is_some_and(|page| {
             offset
                 .checked_add(mapped_size)
-                .is_some_and(|end| end <= page.size())
+                .is_some_and(|end| end <= page.buffer.size())
         });
         let offset = if fits {
             offset
@@ -141,10 +169,14 @@ impl InstanceArena {
             let page_size = self.page_size.unwrap_or(Self::PAGE_SIZE);
             #[cfg(not(test))]
             let page_size = Self::PAGE_SIZE;
+            let page_size = if upload { 256 * 1024 } else { page_size };
             let primary = owner.features().contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS);
-            let growth = if primary { page_size } else { self.next_size };
+            let reusable = primary || upload;
+            let growth = if reusable { page_size } else { self.next_size };
             let capacity = mapped_size.max(growth.min(owner.limits().max_buffer_size));
-            let usage = if primary {
+            let usage = if upload {
+                wgt::BufferUsages::COPY_SRC | wgt::BufferUsages::MAP_WRITE
+            } else if primary {
                 wgt::BufferUsages::VERTEX | wgt::BufferUsages::MAP_WRITE
             } else {
                 wgt::BufferUsages::VERTEX
@@ -156,47 +188,62 @@ impl InstanceArena {
             };
             let buffer = match reused {
                 Some(buffer) => buffer,
-                None => owner.create_buffer(&core::resource::BufferDescriptor {
-                    label: Some("WR instance page".into()),
+                None => InstancePage { buffer: owner.create_buffer(&core::resource::BufferDescriptor {
+                    label: Some(if upload { "WR upload page" } else { "WR instance page" }.into()),
                     size: capacity,
                     usage,
                     mapped_at_creation: true,
                 }).map_err(|e| e.to_string())?,
+                    ready: reusable.then(|| Arc::new(std::sync::atomic::AtomicU8::new(0))),
+                },
             };
             self.pages.push(buffer);
             self.next_size = capacity.min(page_size).saturating_mul(2).min(page_size);
             0
         };
-        let buffer = self.pages.last().unwrap();
-        {
-            let mapping = buffer
-                .get_mapped_range(offset, Some(mapped_size))
-                .map_err(|e| e.to_string())?;
-            mapping
-                .write_slice()
-                .slice(..data.len())
-                .copy_from_slice(data);
-        }
         self.used = offset + mapped_size;
         Ok(InstanceSlice {
-            buffer: buffer.clone(),
+            buffer: self.pages.last().unwrap().buffer.clone(),
             offset,
-            size,
+            size: mapped_size,
         })
     }
 
-    fn seal(&mut self, owner: &Device, pool: &mut InstancePool) -> Result<()> {
+    fn seal(&mut self, pool: &mut InstancePool) {
         for page in self.pages.drain(..) {
-            page.unmap();
-            if page.usage().contains(wgt::BufferUsages::MAP_WRITE)
-                && page.size() == Self::PAGE_SIZE
+            page.buffer.unmap();
+            if page.buffer.usage().contains(wgt::BufferUsages::MAP_WRITE)
+                && page.buffer.size() <= pool.max_bytes - pool.retained_bytes
                 && pool.pending.len() + pool.reusable.len() < InstancePool::MAX_PAGES {
+                pool.retained_bytes += page.buffer.size();
                 pool.pending.push(page);
             }
         }
         self.used = 0;
         self.next_size = 0;
-        owner.check().map_err(|e| e.to_string())
+    }
+}
+
+// Uploads share mapped pages, but keep disjoint ranges until their submission completes.
+pub(super) struct TextureUploads {
+    arena: InstanceArena,
+    pool: InstancePool,
+}
+
+impl Default for TextureUploads {
+    fn default() -> Self {
+        Self { arena: InstanceArena::default(), pool: InstancePool {
+            max_bytes: 32 * 1024 * 1024, ..InstancePool::default()
+        }}
+    }
+}
+
+impl TextureUploads {
+    pub(super) fn allocate(&mut self, owner: &Device, size: u64)
+        -> Result<(Arc<core::resource::Buffer>, u64)>
+    {
+        let slice = self.arena.reserve(owner, &mut self.pool, size, true)?;
+        Ok((slice.buffer, slice.offset))
     }
 }
 
@@ -286,7 +333,6 @@ struct Pass {
     scissor: Option<DeviceIntRect>,
     started: bool,
     pending: Vec<Draw>,
-    instances: InstanceArena,
 }
 
 pub(in crate::device) struct RenderDevice {
@@ -297,6 +343,8 @@ pub(in crate::device) struct RenderDevice {
     vertex_arrays: VertexArrayStore,
     uploads: UploadBuffers,
     instance_pool: InstancePool,
+    instances: InstanceArena,
+    texture_uploads: TextureUploads,
     encoder: Option<Arc<core::command::CommandEncoder>>,
     pass: Option<Pass>,
     samplers: Samplers,
@@ -317,6 +365,8 @@ pub(in crate::device) struct RenderDevice {
     skipped_pass: bool,
     frame: GpuFrameId,
     inside_frame: bool,
+    capture_pending: bool,
+    capture_this_frame: bool,
     pub(super) submitted: core::SubmissionIndex,
     pub(super) completed: Arc<AtomicU64>,
     in_flight: VecDeque<core::SubmissionIndex>,
@@ -381,6 +431,8 @@ impl RenderDevice {
             vertex_arrays: VertexArrayStore::default(),
             uploads: UploadBuffers::default(),
             instance_pool: InstancePool::default(),
+            instances: InstanceArena::default(),
+            texture_uploads: TextureUploads::default(),
             encoder: None,
             pass: None,
             samplers,
@@ -398,6 +450,8 @@ impl RenderDevice {
             skipped_pass: false,
             frame: GpuFrameId::new(0),
             inside_frame: false,
+            capture_pending: false,
+            capture_this_frame: false,
             submitted: 0,
             completed: Arc::new(AtomicU64::new(0)),
             in_flight: VecDeque::new(),
@@ -422,7 +476,7 @@ impl RenderDevice {
         Ok(result)
     }
     pub fn failure(&self) -> Option<&str> {
-        if self.failure.get().is_none() {
+        if !self.inside_frame {
             if let Some(error) = self.owner.failure() {
                 if error.kind == wgt::error::ErrorType::OutOfMemory {
                     self.out_of_memory.set(true);
@@ -433,9 +487,6 @@ impl RenderDevice {
         self.failure.get().map(String::as_str)
     }
     pub fn operation<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Option<T> {
-        if self.failure.get().is_some() {
-            return None;
-        }
         let result = op(self);
         self.record_result(result)
     }
@@ -443,23 +494,24 @@ impl RenderDevice {
         match result {
             Ok(value) => Some(value),
             Err(error) => {
-                if self.failure.get().is_none()
-                    && self
-                        .owner
-                        .failure()
-                        .is_some_and(|e| e.kind == wgt::error::ErrorType::OutOfMemory)
-                {
-                    self.out_of_memory.set(true);
-                }
                 let _ = self.failure.set(error);
                 self.pass = None;
                 self.instance_pool = InstancePool::default();
+                self.instances = InstanceArena::default();
+                self.texture_uploads = TextureUploads::default();
                 self.bindings = BindingCache::default();
                 self.projections = ProjectionCache::default();
                 self.tiles = TileCache::default();
                 self.primitives = PrimitivePipelines::default();
                 self.inside_frame = false;
                 self.encoder = None;
+                self.capture_pending = false;
+                self.capture_this_frame = false;
+                self.skipped_pass = false;
+                self.textures.set_output(None);
+                if let Some(surface) = &mut self.surface {
+                    let _ = surface.discard();
+                }
                 None
             }
         }
@@ -476,6 +528,19 @@ impl RenderDevice {
         }
         Ok(true)
     }
+    fn drain(&mut self) -> Result<()> {
+        if self.inside_frame {
+            return Err("Vulkan surface lifecycle changes require a frame boundary".into());
+        }
+        if let Some(error) = self.failure().map(str::to_owned) {
+            let _ = self.poll();
+            return Err(error);
+        }
+        let index = self.submit()?;
+        self.owner.wait_for(index).map_err(|e| e.to_string())?;
+        self.completed.fetch_max(index, Ordering::Release);
+        self.poll()
+    }
     fn commands(&mut self) -> Result<Arc<core::command::CommandEncoder>> {
         if self.encoder.is_none() {
             self.encoder = Some(
@@ -486,6 +551,13 @@ impl RenderDevice {
         }
         Ok(self.encoder.as_ref().unwrap().clone())
     }
+    fn finish_encoder(&mut self) -> Option<Arc<core::command::CommandBuffer>> {
+        let encoder = self.encoder.take()?;
+        self.instances.seal(&mut self.instance_pool);
+        self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
+        Some(encoder.finish(&wgt::CommandBufferDescriptor::default()))
+    }
+
     pub(super) fn poll(&mut self) -> Result<()> {
         self.owner.poll().map_err(|e| e.to_string())?;
         while self
@@ -501,6 +573,9 @@ impl RenderDevice {
         self.submit_inner(false)
     }
     fn submit_inner(&mut self, present: bool) -> Result<core::SubmissionIndex> {
+        if let Some(error) = self.failure.get() {
+            return Err(error.clone());
+        }
         self.flush_pass(StoreOp::Store)?;
         if self.in_flight.len() >= 2 {
             self.poll()?;
@@ -510,19 +585,19 @@ impl RenderDevice {
             self.owner.wait_for(index).map_err(|e| e.to_string())?;
             self.completed.fetch_max(index, Ordering::Release);
         }
-        let commands = self
-            .encoder
-            .take()
-            .map(|encoder| encoder.finish(&wgt::CommandBufferDescriptor::default()));
+        let commands = self.finish_encoder();
         let index = self
             .owner
             .submit(commands.as_slice())
             .map_err(|e| e.to_string())?;
         self.instance_pool.submitted();
+        self.texture_uploads.pool.submitted();
         if present {
             if let Some(surface) = &mut self.surface {
-                self.textures.set_output(None);
-                surface.present()?;
+                if surface.has_output() {
+                    self.textures.set_output(None);
+                    surface.present()?;
+                }
             }
         }
         let completed = self.completed.clone();
@@ -554,6 +629,7 @@ impl RenderDevice {
                 .ok_or("Vulkan frame identifiers exhausted")?,
         );
         self.inside_frame = true;
+        self.capture_this_frame = std::mem::take(&mut self.capture_pending);
         if let Some(surface) = &mut self.surface {
             surface.begin_frame();
         }
@@ -568,7 +644,23 @@ impl RenderDevice {
         if !self.inside_frame || self.pass.is_some() || self.skipped_pass {
             return Err("Vulkan frame has unfinished passes".into());
         }
+        let capture = std::mem::take(&mut self.capture_this_frame);
+        let had_output = self.surface.as_ref().is_some_and(|s| s.has_output());
+        let snapshot = if capture && self.surface.as_ref().is_some_and(|s| s.snapshot_enabled()) {
+            let encoder = self.commands()?;
+            Some(self.surface.as_ref().unwrap().snapshot(&encoder)?)
+        } else {
+            None
+        };
         let index = self.submit_inner(true)?;
+        if had_output || (capture && self.surface.is_some()) {
+            let presented = self
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.outcome == Some(PresentResult::Presented));
+            self.textures
+                .set_output(if presented { snapshot } else { None });
+        }
         self.inside_frame = false;
         Ok(index)
     }
@@ -597,7 +689,6 @@ impl RenderDevice {
             scissor: None,
             started: false,
             pending: Vec::new(),
-            instances: InstanceArena::default(),
         });
         Ok(())
     }
@@ -651,7 +742,6 @@ impl RenderDevice {
                 pass.pending.insert(0, clear);
             }
         }
-        pass.instances.seal(&self.owner, &mut self.instance_pool)?;
         let encoder = self.commands()?;
         let mut native = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
             label: Some("WR render pass".into()),
@@ -770,7 +860,6 @@ impl RenderDevice {
             }
         }
         native.end();
-        self.owner.check().map_err(|e| e.to_string())?;
         pass.started = true;
         self.pass = Some(pass);
         Ok(())
@@ -841,7 +930,7 @@ impl RenderDevice {
             }
         };
         let c = color.unwrap_or([0.; 4]);
-        let instances = pass.instances.append(
+        let instances = self.instances.append(
             &self.owner, &mut self.instance_pool,
             as_bytes(&[0., 0., full.width() as f32, full.height() as f32, c[0], c[1], c[2], c[3]]),
         )?;
@@ -998,9 +1087,6 @@ impl RenderDevice {
                 )
                 .ok_or("Vulkan draw exceeds instance data")?;
             let instance_buffer = self
-                .pass
-                .as_mut()
-                .unwrap()
                 .instances
                 .append(&self.owner, &mut self.instance_pool, bytes)?;
             (
@@ -1076,7 +1162,7 @@ impl RenderDevice {
         let image = self.textures.image(texture)?;
         let encoder = self.commands()?;
         self.owner
-            .upload_texture(&encoder, &image.raw, 0, rect, data, stride, 0, format)
+            .upload_texture_pooled(&encoder, &image.raw, 0, rect, data, stride, 0, format, Some(&mut self.texture_uploads))
             .map_err(|e| e.to_string())?;
         self.generate_mipmaps(&image)
     }
@@ -1105,7 +1191,7 @@ impl RenderDevice {
         for chunk in chunks {
             let image = self.textures.image(chunk.texture)?;
             self.owner
-                .upload_texture(
+                .upload_texture_pooled(
                     &encoder,
                     &image.raw,
                     0,
@@ -1114,6 +1200,7 @@ impl RenderDevice {
                     chunk.stride,
                     i32::try_from(chunk.offset).map_err(|e| e.to_string())?,
                     chunk.format_override,
+                    Some(&mut self.texture_uploads),
                 )
                 .map_err(|e| e.to_string())?;
             if !images.iter().any(|i| Arc::ptr_eq(i, &image)) {
