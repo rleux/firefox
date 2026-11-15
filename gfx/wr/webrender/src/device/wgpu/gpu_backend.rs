@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use super::*;
+use crate::wgpu::{SurfaceWindow, SurfaceOptions};
 use crate::device as wr;
 use crate::device::query::{GpuProfiler, GpuQueryBackend, GpuQueryId, GpuQueryKind};
 use crate::internal_types::{RenderTargetInfo, Swizzle, SwizzleSettings};
@@ -156,6 +157,75 @@ impl wr::GpuBackend for RenderDevice {
     fn failure(&self) -> Option<&str> {
         RenderDevice::failure(self)
     }
+    fn present_result(&self) -> Option<wr::PresentResult> {
+        self.surface.as_ref().and_then(|s| s.outcome)
+    }
+    fn gpu_submission_status(&mut self, poll: bool) -> Result<Option<wr::GpuSubmissionStatus>, String> {
+        if poll {
+            let result = self.poll();
+            if let Err(error) = result {
+                self.record_result::<()>(Err(error));
+            }
+        }
+        if let Some(error) = self.failure.get() {
+            return Err(error.to_owned());
+        }
+        Ok(Some(wr::GpuSubmissionStatus {
+            submitted: self.submitted,
+            completed: self.completed.load(Ordering::Acquire),
+        }))
+    }
+    fn set_surface_paused(&mut self, paused: bool) -> Result<(), String> {
+        if self.surface.is_none() {
+            return Ok(());
+        }
+        let result = self
+            .drain()
+            .and_then(|_| self.surface.as_mut().unwrap().pause(paused));
+        if result.is_ok() {
+            self.capture_pending = false;
+            self.capture_this_frame = false;
+        }
+        result
+    }
+    fn set_wgpu_surface(
+        &mut self,
+        window: Option<Rc<dyn SurfaceWindow>>,
+        options: SurfaceOptions,
+    ) -> Result<(), String> {
+        if self.surface.is_none() {
+            return Err("Vulkan device was not created for window presentation".into());
+        }
+        let drained = self.drain();
+        let result = if window.is_none() {
+            self.textures.set_output(None);
+            let detached = self.surface.as_mut().unwrap().replace(None, options);
+            drained.and(detached)
+        } else {
+            drained.and_then(|_| self.surface.as_mut().unwrap().replace(window, options))
+        };
+        if result.is_ok() {
+            self.capture_pending = false;
+            self.capture_this_frame = false;
+            self.textures.set_output(None);
+        }
+        result
+    }
+    fn prepare_readback(&mut self) -> Result<bool, String> {
+        let result = self
+            .surface
+            .as_mut()
+            .map(|s| s.enable_readback())
+            .unwrap_or(Ok(true));
+        let supported = self
+            .record_result(result)
+            .ok_or_else(|| self.failure.get().unwrap().to_owned())?;
+        self.capture_pending |= supported && self.surface.is_some();
+        Ok(supported)
+    }
+    fn readback_ready(&self) -> bool {
+        self.textures.output().is_some()
+    }
     fn blend_barrier(&self) {}
     fn shader_feature_flags(&self) -> ShaderFeatureFlags {
         self.properties.shader_feature_flags()
@@ -225,17 +295,6 @@ impl wr::GpuBackend for RenderDevice {
         descriptor: &wr::VertexDescriptor,
         samplers: &[(&'static str, wr::TextureSlot)],
     ) -> Result<(), wr::ShaderError> {
-        if let Some(error) = self.failure().map(str::to_owned) {
-            let result = self.programs.delete(program);
-            self.record_result(result);
-            program.id = 0;
-            program.is_initialized = false;
-            return Err(wr::ShaderError::Link(
-                program.source_info.base_filename.into(),
-                error,
-                Vec::new(),
-            ));
-        }
         self.programs.link(program, descriptor)?;
         self.programs
             .state_mut(program)
@@ -345,13 +404,6 @@ impl wr::GpuBackend for RenderDevice {
         name: &'static str,
         features: &[&'static str],
     ) -> Result<Program, wr::ShaderError> {
-        if let Some(error) = self.failure() {
-            return Err(wr::ShaderError::Compilation(
-                name.into(),
-                error.into(),
-                Vec::new(),
-            ));
-        }
         self.programs.create(name, features)
     }
     #[cfg(feature = "debugger")]
@@ -405,12 +457,10 @@ impl wr::GpuBackend for RenderDevice {
         (String::new(), String::new())
     }
     fn set_uniforms(&self, program: &Program, transform: &Transform3D<f32>) {
-        if self.failure.get().is_none() {
-            self.programs
-                .state(program)
-                .expect("Vulkan uniforms require a linked program")
-                .set_transform(transform);
-        }
+        self.programs
+            .state(program)
+            .expect("Vulkan uniforms require a linked program")
+            .set_transform(transform);
     }
     fn set_shader_texture_size(&self, _: &Program, _: DeviceSize) {}
     fn create_transfer_buffer_with_size(&mut self, size: usize) -> TransferBuffer {
@@ -506,7 +556,7 @@ impl wr::GpuBackend for RenderDevice {
                 .ok_or("Vulkan upload exceeds buffer or address-space limits")?;
             Ok((length, stride))
         })
-        .ok_or_else(|| self.failure().unwrap().to_owned())
+        .ok_or_else(|| self.failure.get().unwrap().to_owned())
     }
     fn allocate_upload_buffer(
         &mut self,
@@ -516,14 +566,14 @@ impl wr::GpuBackend for RenderDevice {
         persistent: bool,
     ) -> Result<UploadBufferMapping, String> {
         self.operation(|device| device.uploads.allocate(buffer, size, persistent))
-            .ok_or_else(|| self.failure().unwrap().to_owned())
+            .ok_or_else(|| self.failure.get().unwrap().to_owned())
     }
     fn map_upload_buffer(
         &mut self,
         buffer: &TransferBuffer,
     ) -> Result<NonNull<MaybeUninit<u8>>, String> {
         self.operation(|device| device.uploads.map(buffer))
-            .ok_or_else(|| self.failure().unwrap().to_owned())
+            .ok_or_else(|| self.failure.get().unwrap().to_owned())
     }
     fn flush_upload_buffer(
         &mut self,
@@ -562,7 +612,7 @@ impl wr::GpuBackend for RenderDevice {
         })
     }
     fn poll_fence(&self, fence: &wr::Fence) -> wr::FenceStatus {
-        if self.owner.poll().is_err() || self.failure().is_some() {
+        if self.owner.poll().is_err() || self.failure.get().is_some() {
             wr::FenceStatus::Error
         } else if fence.0 as u64 <= self.completed.load(Ordering::Acquire) {
             wr::FenceStatus::Signaled
@@ -747,7 +797,11 @@ impl wr::GpuBackend for RenderDevice {
     }
     fn deinit(&mut self) {
         self.pass = None;
+        self.instances.seal(&mut self.instance_pool);
+        self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
+        self.texture_uploads = TextureUploads::default();
         self.instance_pool = InstancePool::default();
+        self.instances = InstanceArena::default();
         self.bindings = BindingCache::default();
         self.projections = ProjectionCache::default();
         self.tiles = TileCache::default();

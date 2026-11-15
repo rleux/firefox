@@ -139,7 +139,7 @@ impl RenderDevice {
                 group
             }
         };
-        let slice = pass.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
+        let slice = self.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
         pass.pending.push(Draw {
             pipeline,
             bindings: projection_group,

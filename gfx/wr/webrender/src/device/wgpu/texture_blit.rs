@@ -230,7 +230,6 @@ impl RenderDevice {
                 depth_load: LoadOp::Load,
             },
             pending: vec![draw],
-            instances: InstanceArena::default(),
         });
         let result = self.flush_pass(StoreOp::Store);
         self.pass = previous;
@@ -285,6 +284,6 @@ impl RenderDevice {
         } else {
             encoder.copy_texture_to_texture(&info(&source, x, y)?, &info(&target, dx, dy)?, &size);
         }
-        self.owner.check().map_err(|e| e.to_string())
+        Ok(())
     }
 }

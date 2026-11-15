@@ -278,8 +278,8 @@ fn check_instance_pages(primary: bool) {
             .unwrap();
         assert_eq!(large.buffer.size(), InstanceArena::PAGE_SIZE + 4);
         assert_eq!(large.offset, 0);
-        let pages = arena.pages.clone();
-        arena.seal(&owner, &mut pool).unwrap();
+        let pages: Vec<_> = arena.pages.iter().map(|p| p.buffer.clone()).collect();
+        arena.seal(&mut pool);
         let split = arena.append(&owner, &mut pool, &[0xCE; 16]).unwrap();
         assert_eq!(split.offset, 0);
         assert_eq!(split.buffer.size(), if primary { InstanceArena::PAGE_SIZE } else { 16 });
@@ -349,7 +349,7 @@ fn check_instance_pages(primary: bool) {
     assert_eq!(overflow.offset, if primary { 40 } else { 0 });
     assert_eq!(padded.offset, if primary { 80 } else { 40 });
     assert_eq!(alignment.pages.len(), if primary { 1 } else { 2 });
-    assert_eq!(alignment.pages.iter().map(|p| p.size()).sum::<u64>(), if primary { InstanceArena::PAGE_SIZE } else { 108 });
+    assert_eq!(alignment.pages.iter().map(|p| p.buffer.size()).sum::<u64>(), if primary { InstanceArena::PAGE_SIZE } else { 108 });
     drop((alignment, tiny, overflow, padded));
     let mut pool = InstancePool::default();
     let mut arena = InstanceArena::default();
@@ -403,7 +403,7 @@ fn native_instance_pages_pack_draws_and_bound_growth() {
             assert!(slice.offset + slice.size <= slice.buffer.size());
             assert!(slice.buffer.size() <= cap || slice.buffer.size() == size);
         }
-        let allocated = arena.pages.iter().map(|page| page.size()).sum::<u64>();
+        let allocated = arena.pages.iter().map(|page| page.buffer.size()).sum::<u64>();
         assert!(
             allocated <= aligned_bytes * 2 + cap,
             "cap {}, allocated {}, aligned {}",
@@ -411,7 +411,7 @@ fn native_instance_pages_pack_draws_and_bound_growth() {
             allocated,
             aligned_bytes
         );
-        arena.seal(&owner, &mut pool).unwrap();
+        arena.seal(&mut pool);
         let fresh = arena.append(&owner, &mut pool, &[0xAA; 16]).unwrap();
         assert_eq!(fresh.buffer.size(), if primary { cap } else { 16 });
         assert!(!Arc::ptr_eq(&first.buffer, &fresh.buffer));
@@ -428,22 +428,24 @@ fn instance_pool_reuses_only_completed_mappings() {
     let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
     let mut pool = InstancePool::default();
     let mut arena = InstanceArena::default();
-    let first = arena.append(&owner, &mut pool, &[0xAB; 32]).unwrap();
-    arena.seal(&owner, &mut pool).unwrap();
+    let first = arena.append(&owner, &mut pool, &[0xAB; 128 * 1024]).unwrap();
+    arena.seal(&mut pool);
     assert!(pool.take(InstanceArena::PAGE_SIZE).is_none());
-    let second = arena.append(&owner, &mut pool, &[0xCD; 32]).unwrap();
+    let second = arena.append(&owner, &mut pool, &[0xCD; 128 * 1024]).unwrap();
     assert!(!Arc::ptr_eq(&first.buffer, &second.buffer));
     let index = owner.submit(&[]).unwrap();
     pool.submitted();
     owner.wait_for(index).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while pool.reusable[0].ready.load(Ordering::Acquire) == 0 {
+    while pool.reusable[0].ready.as_ref().unwrap().load(Ordering::Acquire) == 0 {
         owner.poll().unwrap();
         assert!(std::time::Instant::now() < deadline);
     }
-    let reused = pool.take(InstanceArena::PAGE_SIZE).unwrap();
-    assert!(Arc::ptr_eq(&first.buffer, &reused));
-    reused.get_mapped_range(0, Some(32)).unwrap().write_slice().copy_from_slice(&[0xCD; 32]);
-    reused.unmap();
+    assert_eq!(pool.retained_bytes, 128 * 1024);
+    let reused = pool.take(64 * 1024).unwrap();
+    assert_eq!(pool.retained_bytes, 0);
+    assert!(Arc::ptr_eq(&first.buffer, &reused.buffer));
+    reused.buffer.get_mapped_range(0, Some(32)).unwrap().write_slice().copy_from_slice(&[0xCD; 32]);
+    reused.buffer.unmap();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
