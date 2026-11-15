@@ -5,6 +5,9 @@
 use api::units::*;
 use api::{ColorF, ImageBufferKind, ImageRendering, PremultipliedColorF};
 use crate::batch::BatchTextures;
+use smallvec::SmallVec;
+use crate::device::{Texture, TILE_TEXTURES};
+use crate::internal_types::Swizzle;
 use crate::composite::{
     CompositeState, CompositeSurfaceFormat, CompositeTileSurface,
     CompositorInputLayer, CompositorSurfaceUsage, CompositorSurfaceTransform,
@@ -253,6 +256,33 @@ impl Renderer {
         self.gpu_profiler.finish_sampler(opaque_sampler);
     }
 
+    fn flush_tile_batch(
+        &mut self,
+        instances: &[CompositeInstance],
+        indexed_sources: &[TextureSource],
+        shader: (CompositeSurfaceFormat, ImageBufferKind, CompositeFeatures, Option<DeviceSize>),
+        textures: &BatchTextures,
+        projection: &default::Transform3D<f32>,
+        stats: &mut RendererStats,
+    ) {
+        if indexed_sources.is_empty() {
+            self.shaders.borrow_mut().get_composite_shader(shader.0, shader.1, shader.2).bind(
+                &mut self.device, projection, shader.3, &mut self.renderer_errors,
+                &mut self.profile, &mut self.command_log,
+            );
+            self.draw_instanced_batch(instances, VertexArrayKind::Composite, textures, stats);
+        } else {
+            let resolver = &self.texture_resolver;
+            let textures: SmallVec<[&Texture; TILE_TEXTURES]> = indexed_sources.iter().map(|source| {
+                resolver.resolve(source).unwrap().0
+            }).collect();
+            self.device.draw_tile_run(&textures, instances, projection);
+            self.profile.inc(profiler::DRAW_CALLS);
+            self.profile.add(profiler::VERTICES, 6 * instances.len());
+            stats.total_draw_calls += 1;
+        }
+    }
+
     /// Draw a list of tiles to the framebuffer
     fn draw_tile_list<'a, I: Iterator<Item = &'a occlusion::Item<OcclusionItemKey>>>(
         &mut self,
@@ -261,7 +291,10 @@ impl Renderer {
         external_surfaces: &[ResolvedExternalSurface],
         projection: &default::Transform3D<f32>,
         stats: &mut RendererStats,
+        allow_indexed: bool,
     ) {
+        let mut indexed_sources = SmallVec::<[TextureSource; TILE_TEXTURES]>::new();
+        let mut current_filter = None;
         let mut current_shader_params = (
             CompositeSurfaceFormat::Rgba,
             ImageBufferKind::Texture2D,
@@ -288,7 +321,7 @@ impl Renderer {
             };
 
             // Work out the draw params based on the tile surface
-            let (instance, textures, shader_params) = match tile.surface {
+            let (mut instance, textures, shader_params) = match tile.surface {
                 CompositeTileSurface::Color { color } => {
                     let dummy = TextureSource::Dummy;
                     let image_buffer_kind = dummy.image_buffer_kind();
@@ -401,63 +434,46 @@ impl Renderer {
                 }
             };
 
-            // Flush batch if shader params or textures changed
-            let flush_batch = !current_textures.is_compatible_with(&textures) ||
-                shader_params != current_shader_params;
-
-            if flush_batch && !instances.is_empty() {
-                self.shaders
-                    .borrow_mut()
-                    .get_composite_shader(
-                        current_shader_params.0,
-                        current_shader_params.1,
-                        current_shader_params.2,
-                    ).bind(
-                        &mut self.device,
-                        projection,
-                        current_shader_params.3,
-                        &mut self.renderer_errors,
-                        &mut self.profile,
-                        &mut self.command_log,
-                    );
-                self.draw_instanced_batch(
-                    &instances,
-                    VertexArrayKind::Composite,
-                    &current_textures,
-                    stats,
-                );
-
+            let source = textures.input.colors[0];
+            let mut slot = indexed_sources.iter().position(|entry| *entry == source);
+            let filter = if allow_indexed && shader_params.2 == CompositeFeatures::all()
+                && matches!(tile.surface, CompositeTileSurface::Texture { .. })
+                && matches!(source, TextureSource::TextureCache(_, swizzle) if swizzle == Swizzle::default())
+            {
+                match slot {
+                    Some(_) => current_filter,
+                    None => Some(self.texture_resolver.resolve(&source).unwrap().0.get_filter()),
+                }
+            } else {
+                None
+            };
+            let flush = if filter.is_some() {
+                current_filter != filter || (slot.is_none() && indexed_sources.len() == TILE_TEXTURES)
+            } else {
+                current_filter.is_some() || !current_textures.is_compatible_with(&textures)
+                    || shader_params != current_shader_params
+            };
+            if flush && !instances.is_empty() {
+                self.flush_tile_batch(&instances, &indexed_sources, current_shader_params,
+                                      &current_textures, projection, stats);
                 instances.clear();
+                indexed_sources.clear();
+                slot = None;
             }
+            if filter.is_some() {
+                instance.texture_index = slot.unwrap_or_else(|| {
+                    indexed_sources.push(source);
+                    indexed_sources.len() - 1
+                }) as f32;
+            }
+            instances.push(instance);
+            current_filter = filter;
             current_shader_params = shader_params;
             current_textures = textures;
-
-            // Add instance to current batch
-            instances.push(instance);
         }
-
-        // Flush the last batch
         if !instances.is_empty() {
-            self.shaders
-                .borrow_mut()
-                .get_composite_shader(
-                    current_shader_params.0,
-                    current_shader_params.1,
-                    current_shader_params.2,
-                ).bind(
-                    &mut self.device,
-                    projection,
-                    current_shader_params.3,
-                    &mut self.renderer_errors,
-                    &mut self.profile,
-                    &mut self.command_log,
-                );
-            self.draw_instanced_batch(
-                &instances,
-                VertexArrayKind::Composite,
-                &current_textures,
-                stats,
-            );
+            self.flush_tile_batch(&instances, &indexed_sources, current_shader_params,
+                                  &current_textures, projection, stats);
         }
     }
 
@@ -504,6 +520,11 @@ impl Renderer {
             }
         }
 
+        let allow_indexed = matches!(draw_target, DrawTarget::Default { .. })
+            && self.device.supports_indexed_tiles()
+            && self.enable_instancing
+            && self.command_log.is_none()
+            && !self.debug_flags.contains(DebugFlags::DISABLE_BATCHING);
         // Draw opaque tiles
         let opaque_items = layer.occlusion.opaque_items();
         if !opaque_items.is_empty() {
@@ -515,6 +536,7 @@ impl Renderer {
                 &composite_state.external_surfaces,
                 projection,
                 &mut results.stats,
+                allow_indexed,
             );
             self.gpu_profiler.finish_sampler(opaque_sampler);
         }
@@ -530,6 +552,7 @@ impl Renderer {
                 &composite_state.external_surfaces,
                 projection,
                 &mut results.stats,
+                allow_indexed,
             );
             self.gpu_profiler.finish_sampler(transparent_sampler);
         }

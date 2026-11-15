@@ -24,9 +24,17 @@ use std::{
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
+#[path = "indexed_tiles.rs"]
+mod indexed_tiles;
+use indexed_tiles::TileCache;
+#[path = "primitive_pass.rs"]
+mod primitive_pass;
+use primitive_pass::PrimitivePipelines;
+
 struct Draw {
     pipeline: Arc<DrawPipeline>,
     bindings: Arc<core::binding_model::BindGroup>,
+    tile_textures: Option<Arc<core::binding_model::BindGroup>>,
     vertices: Arc<core::resource::Buffer>,
     instances: Option<InstanceSlice>,
     indices: Option<(Arc<core::resource::Buffer>, wgt::IndexFormat)>,
@@ -34,8 +42,23 @@ struct Draw {
     count: u32,
     instance_count: u32,
     scissor: DeviceIntRect,
-    viewport: DeviceIntRect,
-    depth: std::ops::Range<f32>,
+    viewport: DrawViewport,
+}
+
+enum DrawViewport {
+    Pass,
+    Clear(f32),
+}
+
+#[derive(Default)]
+struct InlineDrawState {
+    // Commands in the pass retain the resources whose addresses we compare.
+    pipeline: Option<*const core::pipeline::RenderPipeline>,
+    binding: Option<*const core::binding_model::BindGroup>,
+    tile_textures: Option<*const core::binding_model::BindGroup>,
+    viewport: Option<(DeviceIntRect, [f32; 2])>,
+    scissor: Option<DeviceIntRect>,
+    quad_bound: bool,
 }
 
 struct InstanceSlice {
@@ -44,8 +67,45 @@ struct InstanceSlice {
     size: u64,
 }
 
+struct MappedInstancePage {
+    buffer: Arc<core::resource::Buffer>,
+    ready: Arc<std::sync::atomic::AtomicU8>,
+}
+
 #[derive(Default)]
-// Pages stay mapped only while their draws are pending; sealed bytes are never reused.
+struct InstancePool {
+    pending: Vec<Arc<core::resource::Buffer>>,
+    reusable: Vec<MappedInstancePage>,
+}
+
+impl InstancePool {
+    const MAX_PAGES: usize = 64;
+
+    fn take(&mut self, capacity: u64) -> Option<Arc<core::resource::Buffer>> {
+        self.reusable.retain(|p| p.ready.load(Ordering::Acquire) != 2);
+        let index = self.reusable.iter().position(|p| {
+            p.buffer.size() == capacity && p.ready.load(Ordering::Acquire) == 1
+        })?;
+        Some(self.reusable.swap_remove(index).buffer)
+    }
+
+    fn submitted(&mut self) {
+        for buffer in self.pending.drain(..) {
+            if self.reusable.len() == Self::MAX_PAGES {
+                continue;
+            }
+            let ready = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let complete = ready.clone();
+            buffer.map_async(wgt::MapMode::Write, 0, None, Some(Box::new(move |result| {
+                complete.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
+            })));
+            self.reusable.push(MappedInstancePage { buffer, ready });
+        }
+    }
+}
+
+#[derive(Default)]
+// A page is writable again only after core completes its post-submission mapping.
 struct InstanceArena {
     pages: Vec<Arc<core::resource::Buffer>>,
     used: u64,
@@ -57,8 +117,7 @@ struct InstanceArena {
 impl InstanceArena {
     const PAGE_SIZE: u64 = 16 * 1024;
 
-    fn append(&mut self, owner: &Device, data: &[u8]) -> Result<InstanceSlice> {
-        owner.check().map_err(|e| e.to_string())?;
+    fn append(&mut self, owner: &Device, pool: &mut InstancePool, data: &[u8]) -> Result<InstanceSlice> {
         let size = u64::try_from(data.len()).map_err(|e| e.to_string())?;
         let mapped_size = size
             .checked_add(wgt::COPY_BUFFER_ALIGNMENT - 1)
@@ -78,28 +137,33 @@ impl InstanceArena {
         let offset = if fits {
             offset
         } else {
-            let capacity = mapped_size.max(self.next_size.min(owner.limits().max_buffer_size));
-            let usage = if owner
-                .features()
-                .contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS)
-            {
-                wgt::BufferUsages::VERTEX | wgt::BufferUsages::MAP_WRITE
-            } else {
-                wgt::BufferUsages::VERTEX
-            };
-            let buffer = owner
-                .create_buffer(&core::resource::BufferDescriptor {
-                    label: Some("WR instance page".into()),
-                    size: capacity,
-                    usage,
-                    mapped_at_creation: true,
-                })
-                .map_err(|e| e.to_string())?;
-            self.pages.push(buffer);
             #[cfg(test)]
             let page_size = self.page_size.unwrap_or(Self::PAGE_SIZE);
             #[cfg(not(test))]
             let page_size = Self::PAGE_SIZE;
+            let primary = owner.features().contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS);
+            let growth = if primary { page_size } else { self.next_size };
+            let capacity = mapped_size.max(growth.min(owner.limits().max_buffer_size));
+            let usage = if primary {
+                wgt::BufferUsages::VERTEX | wgt::BufferUsages::MAP_WRITE
+            } else {
+                wgt::BufferUsages::VERTEX
+            };
+            let reused = if usage.contains(wgt::BufferUsages::MAP_WRITE) {
+                pool.take(capacity)
+            } else {
+                None
+            };
+            let buffer = match reused {
+                Some(buffer) => buffer,
+                None => owner.create_buffer(&core::resource::BufferDescriptor {
+                    label: Some("WR instance page".into()),
+                    size: capacity,
+                    usage,
+                    mapped_at_creation: true,
+                }).map_err(|e| e.to_string())?,
+            };
+            self.pages.push(buffer);
             self.next_size = capacity.min(page_size).saturating_mul(2).min(page_size);
             0
         };
@@ -121,9 +185,14 @@ impl InstanceArena {
         })
     }
 
-    fn seal(&mut self, owner: &Device) -> Result<()> {
+    fn seal(&mut self, owner: &Device, pool: &mut InstancePool) -> Result<()> {
         for page in self.pages.drain(..) {
             page.unmap();
+            if page.usage().contains(wgt::BufferUsages::MAP_WRITE)
+                && page.size() == Self::PAGE_SIZE
+                && pool.pending.len() + pool.reusable.len() < InstancePool::MAX_PAGES {
+                pool.pending.push(page);
+            }
         }
         self.used = 0;
         self.next_size = 0;
@@ -131,11 +200,80 @@ impl InstanceArena {
     }
 }
 
-struct DrawBindings {
-    pipeline: Arc<DrawPipeline>,
-    projection: Option<Arc<core::resource::Buffer>>,
-    textures: Vec<(Arc<core::resource::TextureView>, TextureFilter)>,
-    raw: Arc<core::binding_model::BindGroup>,
+type BindingKey = (usize, usize, smallvec::SmallVec<[(usize, u32); 8]>);
+
+#[derive(Default)]
+struct BindingCache {
+    entries: crate::internal_types::FastHashMap<
+        BindingKey, (Arc<core::binding_model::BindGroup>, usize)
+    >,
+}
+
+impl BindingCache {
+    const CAPACITY: usize = 256;
+
+    fn get(
+        &mut self,
+        pipeline: &Arc<DrawPipeline>,
+        uniform: Option<&Arc<core::resource::Buffer>>,
+        textures: &[(Cow<'_, Arc<core::resource::TextureView>>, TextureFilter)],
+        samplers: &Samplers,
+        frame: usize,
+    ) -> Result<Arc<core::binding_model::BindGroup>> {
+        // The cached group owns the layout and resources whose addresses form its key.
+        let key = (
+            Arc::as_ptr(&pipeline.prepared.layouts.bindings) as usize,
+            uniform.map_or(0, |b| Arc::as_ptr(b) as usize),
+            textures.iter().map(|(v, f)| (Arc::as_ptr(v.as_ref()) as usize, *f as u32)).collect(),
+        );
+        if let Some((group, used)) = self.entries.get_mut(&key) {
+            *used = frame;
+            return Ok(group.clone());
+        }
+        let textures: smallvec::SmallVec<[_; 8]> = textures.iter()
+            .map(|(view, filter)| (Arc::clone(view.as_ref()), *filter)).collect();
+        let group = pipeline.create_bindings(uniform.cloned(), &textures, &[], samplers)
+            .map_err(|e| e.to_string())?;
+        if self.entries.len() == Self::CAPACITY {
+            let oldest = self.entries.iter().min_by_key(|(_, (_, used))| *used)
+                .unwrap().0.clone();
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (group.clone(), frame));
+        Ok(group)
+    }
+
+    fn retire(&mut self, frame: usize) {
+        self.entries.retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+    }
+
+    fn forget_view(&mut self, view: &Arc<core::resource::TextureView>) {
+        let view = Arc::as_ptr(view) as usize;
+        self.entries.retain(|(_, _, textures), _| !textures.iter().any(|(v, _)| *v == view));
+    }
+}
+
+#[derive(Default)]
+struct ProjectionCache {
+    entries: Vec<(Transform3D<f32>, Arc<core::resource::Buffer>)>,
+}
+
+impl ProjectionCache {
+    fn get(&mut self, owner: &Device, transform: &Transform3D<f32>)
+        -> Result<Arc<core::resource::Buffer>>
+    {
+        if let Some((_, buffer)) = self.entries.iter().find(|(t, _)| t == transform) {
+            return Ok(buffer.clone());
+        }
+        let buffer = owner.create_buffer_with_data(
+            "WR projection", as_bytes(&projection(transform)), wgt::BufferUsages::UNIFORM,
+        ).map_err(|e| e.to_string())?;
+        if self.entries.len() == 32 {
+            self.entries.remove(0);
+        }
+        self.entries.push((*transform, buffer.clone()));
+        Ok(buffer)
+    }
 }
 
 struct Pass {
@@ -158,11 +296,16 @@ pub(in crate::device) struct RenderDevice {
     textures: TextureStore,
     vertex_arrays: VertexArrayStore,
     uploads: UploadBuffers,
+    instance_pool: InstancePool,
     encoder: Option<Arc<core::command::CommandEncoder>>,
     pass: Option<Pass>,
     samplers: Samplers,
-    last_bindings: Option<DrawBindings>,
+    tiles: TileCache,
+    primitives: PrimitivePipelines,
+    bindings: BindingCache,
+    projections: ProjectionCache,
     blit_pipelines: crate::internal_types::FastHashMap<wgt::TextureFormat, Arc<DrawPipeline>>,
+    clear_bindings: Vec<(DeviceIntSize, Arc<core::binding_model::BindGroup>)>,
     clear_pipelines: crate::internal_types::FastHashMap<
         (wgt::TextureFormat, bool, bool, bool),
         Arc<DrawPipeline>,
@@ -226,12 +369,17 @@ impl RenderDevice {
             textures: TextureStore::new(&owner),
             vertex_arrays: VertexArrayStore::default(),
             uploads: UploadBuffers::default(),
+            instance_pool: InstancePool::default(),
             encoder: None,
             pass: None,
             samplers,
-            last_bindings: None,
+            tiles: TileCache::default(),
+            primitives: PrimitivePipelines::default(),
+            bindings: BindingCache::default(),
+            projections: ProjectionCache::default(),
             blit_pipelines: Default::default(),
             clear_pipelines: Default::default(),
+            clear_bindings: Vec::new(),
             quad,
             quad_indices,
             fallback,
@@ -292,7 +440,11 @@ impl RenderDevice {
                 }
                 let _ = self.failure.set(error);
                 self.pass = None;
-                self.last_bindings = None;
+                self.instance_pool = InstancePool::default();
+                self.bindings = BindingCache::default();
+                self.projections = ProjectionCache::default();
+                self.tiles = TileCache::default();
+                self.primitives = PrimitivePipelines::default();
                 self.inside_frame = false;
                 self.encoder = None;
                 None
@@ -322,7 +474,9 @@ impl RenderDevice {
     }
     pub(super) fn submit(&mut self) -> Result<core::SubmissionIndex> {
         self.flush_pass(StoreOp::Store)?;
-        self.poll()?;
+        if self.in_flight.len() >= 2 {
+            self.poll()?;
+        }
         if self.in_flight.len() >= 2 {
             let index = self.in_flight.pop_front().unwrap();
             self.owner.wait_for(index).map_err(|e| e.to_string())?;
@@ -336,6 +490,7 @@ impl RenderDevice {
             .owner
             .submit(commands.as_slice())
             .map_err(|e| e.to_string())?;
+        self.instance_pool.submitted();
         let completed = self.completed.clone();
         self.owner.queue.on_submitted_work_done(Box::new(move || {
             completed.fetch_max(index, Ordering::Release);
@@ -359,6 +514,8 @@ impl RenderDevice {
         self.inside_frame = true;
         self.programs.unbind();
         self.vertex_arrays.unbind();
+        self.bindings.retire(self.frame.0);
+        self.tiles.retire(self.frame.0);
         self.textures.begin_frame(self.frame);
         Ok(self.frame)
     }
@@ -438,11 +595,11 @@ impl RenderDevice {
                 LoadOp::Clear(d) => Some(d),
                 _ => None,
             };
-            if let Some(clear) = self.clear_draw(&pass, area, color, depth)? {
+            if let Some(clear) = self.clear_draw(&mut pass, area, color, depth)? {
                 pass.pending.insert(0, clear);
             }
         }
-        pass.instances.seal(&self.owner)?;
+        pass.instances.seal(&self.owner, &mut self.instance_pool)?;
         let encoder = self.commands()?;
         let mut native = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
             label: Some("WR render pass".into()),
@@ -487,40 +644,59 @@ impl RenderDevice {
             }),
             ..Default::default()
         });
-        let mut quad_bound = false;
+        let mut state = InlineDrawState::default();
         for draw in pass.pending.drain(..) {
-            native.set_pipeline(draw.pipeline.raw.clone());
-            native.set_bind_group(
-                0,
-                Some(draw.bindings),
-                if draw.pipeline.shader.projection_stages != 0 {
-                    &[0]
-                } else {
-                    &[]
-                },
-            );
-            native.set_viewport(
-                draw.viewport.min.x as f32,
-                draw.viewport.min.y as f32,
-                draw.viewport.width() as f32,
-                draw.viewport.height() as f32,
-                draw.depth.start,
-                draw.depth.end,
-            );
-            native.set_scissor_rect(
-                draw.scissor.min.x as u32,
-                draw.scissor.min.y as u32,
-                draw.scissor.width() as u32,
-                draw.scissor.height() as u32,
-            );
+            let pipeline = Arc::as_ptr(&draw.pipeline.raw);
+            let pipeline_changed = state.pipeline.replace(pipeline) != Some(pipeline);
+            if pipeline_changed {
+                native.set_pipeline(draw.pipeline.raw.clone());
+            }
+            let binding = Arc::as_ptr(&draw.bindings);
+            if state.binding != Some(binding) {
+                native.set_bind_group(
+                    0,
+                    Some(draw.bindings),
+                    if draw.pipeline.shader.projection_stages != 0 { &[0] } else { &[] },
+                );
+                state.binding = Some(binding);
+            }
+            if let Some(group) = draw.tile_textures {
+                let binding = Arc::as_ptr(&group);
+                if state.tile_textures != Some(binding) {
+                    native.set_bind_group(1, Some(group), &[]);
+                    state.tile_textures = Some(binding);
+                }
+            }
+            let (viewport, depth) = match draw.viewport {
+                DrawViewport::Pass => (pass.viewport, [0.0, 1.0]),
+                DrawViewport::Clear(depth) => (full, [depth, depth]),
+            };
+            if state.viewport.replace((viewport, depth)) != Some((viewport, depth)) {
+                native.set_viewport(
+                    viewport.min.x as f32,
+                    viewport.min.y as f32,
+                    viewport.width() as f32,
+                    viewport.height() as f32,
+                    depth[0],
+                    depth[1],
+                );
+            }
+            if state.scissor.replace(draw.scissor) != Some(draw.scissor) {
+                native.set_scissor_rect(
+                    draw.scissor.min.x as u32,
+                    draw.scissor.min.y as u32,
+                    draw.scissor.width() as u32,
+                    draw.scissor.height() as u32,
+                );
+            }
             let canonical_quad = Arc::ptr_eq(&draw.vertices, &self.quad)
                 && matches!(
                     draw.indices.as_ref(),
                     Some((indices, wgt::IndexFormat::Uint16))
                         if Arc::ptr_eq(indices, &self.quad_indices)
                 );
-            let bind_geometry = !quad_bound || !canonical_quad;
-            quad_bound = canonical_quad;
+            let bind_geometry = !state.quad_bound || !canonical_quad;
+            state.quad_bound = canonical_quad;
             if bind_geometry {
                 native.set_vertex_buffer(0, Some(draw.vertices), 0, None);
             }
@@ -549,7 +725,7 @@ impl RenderDevice {
     }
     fn clear_draw(
         &mut self,
-        pass: &Pass,
+        pass: &mut Pass,
         rect: DeviceIntRect,
         color: Option<[f32; 4]>,
         depth: Option<f32>,
@@ -592,60 +768,44 @@ impl RenderDevice {
             pipeline
         };
         let full = pass.bounds;
-        let matrix = projection(&Transform3D::ortho(
-            0.,
-            full.width() as f32,
-            0.,
-            full.height() as f32,
-            -1.,
-            1.,
-        ));
-        let uniform = self
-            .owner
-            .create_buffer_with_data(
-                "WR clear projection",
-                crate::device::as_bytes(&matrix),
-                wgt::BufferUsages::UNIFORM,
-            )
-            .map_err(|e| e.to_string())?;
-        let bindings = pipeline
-            .create_bindings(Some(uniform), &[], &[], &self.samplers)
-            .map_err(|e| e.to_string())?;
+        let size = full.size();
+        let bindings = match self.clear_bindings.iter().find(|(previous, _)| *previous == size) {
+            Some((_, group)) => group.clone(),
+            None => {
+                let matrix = projection(&Transform3D::ortho(
+                    0., full.width() as f32, 0., full.height() as f32, -1., 1.,
+                ));
+                let uniform = self.owner.create_buffer_with_data(
+                    "WR clear projection", as_bytes(&matrix), wgt::BufferUsages::UNIFORM,
+                ).map_err(|e| e.to_string())?;
+                // All clear pipelines use the same ps_clear bind-group layout.
+                let group = pipeline.create_bindings(Some(uniform), &[], &[], &self.samplers)
+                    .map_err(|e| e.to_string())?;
+                if self.clear_bindings.len() == 8 {
+                    self.clear_bindings.remove(0);
+                }
+                self.clear_bindings.push((size, group.clone()));
+                group
+            }
+        };
         let c = color.unwrap_or([0.; 4]);
-        let instances = self
-            .owner
-            .create_buffer_with_data(
-                "WR clear",
-                crate::device::as_bytes(&[
-                    0.,
-                    0.,
-                    full.width() as f32,
-                    full.height() as f32,
-                    c[0],
-                    c[1],
-                    c[2],
-                    c[3],
-                ]),
-                wgt::BufferUsages::VERTEX,
-            )
-            .map_err(|e| e.to_string())?;
+        let instances = pass.instances.append(
+            &self.owner, &mut self.instance_pool,
+            as_bytes(&[0., 0., full.width() as f32, full.height() as f32, c[0], c[1], c[2], c[3]]),
+        )?;
         let d = depth.unwrap_or(0.);
         Ok(Some(Draw {
             pipeline,
             bindings,
+            tile_textures: None,
             vertices: self.quad.clone(),
-            instances: Some(InstanceSlice {
-                buffer: instances,
-                offset: 0,
-                size: 32,
-            }),
+            instances: Some(instances),
             indices: Some((self.quad_indices.clone(), wgt::IndexFormat::Uint16)),
             first: 0,
             count: 6,
             instance_count: 1,
             scissor,
-            viewport: full,
-            depth: d..d,
+            viewport: DrawViewport::Clear(d),
         }))
     }
     pub fn clear_target(
@@ -656,7 +816,7 @@ impl RenderDevice {
     ) -> Result<()> {
         let mut pass = self.pass.take().ok_or("No Vulkan render pass is active")?;
         let rect = rect.map(|r| r.cast_unit()).unwrap_or(pass.bounds);
-        if let Some(draw) = self.clear_draw(&pass, rect, color, depth)? {
+        if let Some(draw) = self.clear_draw(&mut pass, rect, color, depth)? {
             pass.pending.push(draw);
         }
         self.pass = Some(pass);
@@ -689,7 +849,6 @@ impl RenderDevice {
         else {
             return Ok(());
         };
-        let viewport = pass.viewport;
         let pipeline = self
             .programs
             .pipeline(
@@ -700,7 +859,7 @@ impl RenderDevice {
             )
             .map_err(|e| e.to_string())?;
         let program = self.programs.current()?;
-        let mut textures = Vec::new();
+        let mut textures = smallvec::SmallVec::<[_; 8]>::new();
         for (binding, slot) in program.shader.textures.iter().zip(&program.slots) {
             let resource = self
                 .textures
@@ -713,7 +872,7 @@ impl RenderDevice {
                     "sColor0" | "sColor1" | "sColor2" | "sClipMask"
                 ) =>
                 {
-                    (self.fallback.clone(), TextureFilter::Nearest)
+                    (self.fallback.as_ref(), TextureFilter::Nearest)
                 }
                 None => return Err(format!("Missing Vulkan texture {}", binding.name)),
             };
@@ -725,52 +884,21 @@ impl RenderDevice {
             {
                 return Err("Vulkan draw attachment feedback is unsupported".into());
             }
-            textures.push((image.sampled.clone(), filter));
+            textures.push((Cow::Borrowed(&image.sampled), filter));
         }
-        let uniform = if program.shader.projection_stages != 0 {
+        let snapshot = if program.shader.projection_stages != 0 {
             let mut snapshot = program.projection.borrow_mut();
             if snapshot.is_none() {
-                *snapshot = Some(
-                    self.owner
-                        .create_buffer_with_data(
-                            "WR projection snapshot",
-                            crate::device::as_bytes(&projection(&program.transform.get())),
-                            wgt::BufferUsages::UNIFORM,
-                        )
-                        .map_err(|e| e.to_string())?,
-                );
+                *snapshot = Some(self.projections.get(&self.owner, &program.transform.get())?);
             }
-            snapshot.clone()
+            Some(snapshot)
         } else {
             None
         };
-        let bindings = if let Some(cached) = self.last_bindings.as_ref().filter(|cached| {
-            Arc::ptr_eq(&cached.pipeline, &pipeline)
-                && match (&cached.projection, &uniform) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => true,
-                    _ => false,
-                }
-                && cached.textures.len() == textures.len()
-                && cached
-                    .textures
-                    .iter()
-                    .zip(&textures)
-                    .all(|((a, af), (b, bf))| Arc::ptr_eq(a, b) && af == bf)
-        }) {
-            cached.raw.clone()
-        } else {
-            let raw = pipeline
-                .create_bindings(uniform.clone(), &textures, &[], &self.samplers)
-                .map_err(|e| e.to_string())?;
-            self.last_bindings = Some(DrawBindings {
-                pipeline: pipeline.clone(),
-                projection: uniform,
-                textures,
-                raw: raw.clone(),
-            });
-            raw
-        };
+        let uniform = snapshot.as_deref().and_then(Option::as_ref);
+        let bindings = self.bindings.get(&pipeline, uniform, &textures, &self.samplers, self.frame.0)?;
+        drop(textures);
+        drop(snapshot);
         let vertex_arrays = &self.vertex_arrays;
         let array = vertex_arrays
             .bound
@@ -816,7 +944,7 @@ impl RenderDevice {
                 .as_mut()
                 .unwrap()
                 .instances
-                .append(&self.owner, bytes)?;
+                .append(&self.owner, &mut self.instance_pool, bytes)?;
             (
                 self.quad.clone(),
                 Some(instance_buffer),
@@ -865,6 +993,7 @@ impl RenderDevice {
         let draw = Draw {
             pipeline,
             bindings,
+            tile_textures: None,
             vertices,
             instances: instance_buffer,
             indices: index_buffer,
@@ -872,8 +1001,7 @@ impl RenderDevice {
             count: count as u32,
             instance_count: instances as u32,
             scissor,
-            viewport,
-            depth: 0.0..1.0,
+            viewport: DrawViewport::Pass,
         };
         self.pass.as_mut().unwrap().pending.push(draw);
         Ok(())
@@ -967,3 +1095,10 @@ mod texture_blit;
 #[cfg(test)]
 #[path = "instance_tests.rs"]
 mod instance_tests;
+
+#[path = "gpu_backend.rs"]
+mod backend;
+
+#[cfg(test)]
+#[path = "render_device_tests.rs"]
+mod tests;

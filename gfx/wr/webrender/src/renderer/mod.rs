@@ -113,6 +113,8 @@ use std::collections::hash_map::Entry;
 #[cfg(any(feature = "capture", feature = "replay"))]
 use std::path::PathBuf;
 
+#[cfg(all(feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+pub mod primitive_pass;
 mod composite;
 mod debug;
 mod external_image;
@@ -885,6 +887,7 @@ pub enum RendererError {
     MaxTextureSize,
     SoftwareRasterizer,
     OutOfMemory,
+    Device(String),
 }
 
 /// Flatten a shader build failure into the per-line diagnostics the debugger
@@ -1027,12 +1030,13 @@ impl Renderer {
 
                         if self.frame_must_be_drawn(&prev_doc) {
                             prev_doc.render_reasons |= RenderReasons::TEXTURE_CACHE_FLUSH;
-                            self.render_impl(
+                            let result = self.render_impl(
                                 document_id,
                                 &mut prev_doc,
                                 None,
                                 0,
-                            ).ok();
+                            );
+                            if let Err(errors) = result { self.renderer_errors.extend(errors); }
                         }
 
                         Some(prev_doc.frame.allocator_memory)
@@ -1101,12 +1105,13 @@ impl Renderer {
                                 // As this render will not be presented, we must pass None to
                                 // render_impl. This avoids interfering with partial present
                                 // logic, as well as being more efficient.
-                                self.render_impl(
+                                let result = self.render_impl(
                                     doc_id,
                                     &mut doc,
                                     None,
                                     0,
-                                ).ok();
+                                );
+                                if let Err(errors) = result { self.renderer_errors.extend(errors); }
                             }
                         }
                     }
@@ -1168,6 +1173,7 @@ impl Renderer {
                 }
             }
         }
+        self.check_device_errors();
     }
 
     fn merge_pipeline_info(&mut self, pipeline_info: PipelineInfo) {
@@ -1594,6 +1600,12 @@ impl Renderer {
                 Ok(RenderResults::default())
             }
         };
+
+        let result = if result.is_ok() {
+            self.check_device_errors();
+            if self.renderer_errors.is_empty() { result }
+            else { Err(mem::take(&mut self.renderer_errors)) }
+        } else { result };
 
         drain_filter(
             &mut self.notifications,
@@ -2269,6 +2281,11 @@ impl Renderer {
         if self.device.take_out_of_memory_error() {
             self.renderer_errors.push(RendererError::OutOfMemory);
         }
+        if let Some(error) = self.device.failure() {
+            if !self.renderer_errors.iter().any(|error| matches!(error, RendererError::Device(_))) {
+                self.renderer_errors.push(RendererError::Device(error.to_owned()));
+            }
+        }
     }
 
     fn bind_textures(&mut self, textures: &BatchTextures) {
@@ -2348,9 +2365,7 @@ impl Renderer {
                 let instances = self.vaos.instance_buffer_mut(vertex_array_kind);
                 if self.enable_instancing {
                     self.device
-                        .write_buffer(instances, chunk, ONE_TIME_USAGE_HINT);
-                    self.device
-                        .draw_indexed_triangles_instanced_u16(6, chunk.len() as i32);
+                        .draw_instanced_batch(instances, chunk, ONE_TIME_USAGE_HINT);
                 } else {
                     self.device
                         .write_buffer_repeated(instances, chunk, NonZeroUsize::new(4).unwrap(), ONE_TIME_USAGE_HINT);
@@ -2365,13 +2380,12 @@ impl Renderer {
         self.profile.add(profiler::VERTICES, 6 * data.len());
     }
 
-    fn handle_readback_composite(
-        &mut self,
+    fn composite_readback(
+        resolver: &TextureResolver,
         draw_target: DrawTarget,
-        scissor_rect: Option<FramebufferIntRect>,
         backdrop: &RenderTask,
         readback: &RenderTask,
-    ) {
+    ) -> Option<(FramebufferIntRect, DrawTarget, FramebufferIntRect)> {
         // Extract the rectangle in the backdrop surface's device space of where
         // we need to read from.
         let readback_origin = match readback.kind {
@@ -2380,18 +2394,16 @@ impl Renderer {
                 // If this is a dummy readback, just early out. We know that the
                 // clear of the target will ensure the task rect is already zero alpha,
                 // so it won't affect the rendering output.
-                return;
+                return None;
             }
             _ => unreachable!(),
         };
-
-        self.device.set_scissor(None);
 
         let texture_source = TextureSource::TextureCache(
             readback.get_target_texture(),
             Swizzle::default(),
         );
-        let (cache_texture, _) = self.texture_resolver
+        let (cache_texture, _) = resolver
             .resolve(&texture_source).expect("bug: no source texture");
 
         // Before submitting the composite batch, do the
@@ -2453,16 +2465,25 @@ impl Renderer {
             debug_assert!(!draw_target.is_default());
             let device_to_framebuffer = Scale::new(1i32);
 
-            self.device.blit_render_target(
-                draw_target.into(),
-                src * device_to_framebuffer,
-                cache_draw_target,
-                dest * device_to_framebuffer,
-                TextureFilter::Linear,
-            );
+            return Some((src * device_to_framebuffer, cache_draw_target, dest * device_to_framebuffer));
         }
+        None
+    }
 
-        self.device.set_scissor(scissor_rect);
+    fn handle_readback_composite(
+        &mut self,
+        draw_target: DrawTarget,
+        scissor_rect: Option<FramebufferIntRect>,
+        backdrop: &RenderTask,
+        readback: &RenderTask,
+    ) {
+        if let Some((src, target, dest)) = Self::composite_readback(
+            &self.texture_resolver, draw_target, backdrop, readback,
+        ) {
+            self.device.set_scissor(None);
+            self.device.blit_render_target(draw_target.into(), src, target, dest, TextureFilter::Linear);
+            self.device.set_scissor(scissor_rect);
+        }
     }
 
     fn handle_prims(
@@ -2978,6 +2999,32 @@ impl Renderer {
         let scissor_rect = alpha_batch_container
             .task_scissor_rect
             .map(|rect| draw_target.build_scissor_rect(Some(rect)));
+        #[cfg(all(feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+        if let Some(encoder) = self.device.primitive_pass_encoder() {
+            encoder.draw_primitive_pass(primitive_pass::PrimitivePass {
+                batches: alpha_batch_container,
+                target: draw_target,
+                projection,
+                scissor: scissor_rect,
+                tasks: render_tasks,
+                resolver: &self.texture_resolver,
+                vertex_data: &self.vertex_data,
+                gpu_f: self.gpu_buffer_texture_f.as_ref(),
+                gpu_i: self.gpu_buffer_texture_i.as_ref(),
+                edges: self.gpu_buffer_texture_edges.as_ref(),
+                dither: self.dither_matrix_texture.as_ref(),
+                shaders: &self.shaders,
+                flags: self.debug_flags,
+                overdraw: framebuffer_kind == FramebufferKind::Main && self.debug_flags.contains(DebugFlags::SHOW_OVERDRAW),
+                max_instances: if self.enable_instancing && !self.debug_flags.contains(DebugFlags::DISABLE_BATCHING) {
+                    self.max_primitive_instance_count
+                } else { 1 },
+                history: &mut self.command_log,
+                profile: &mut self.profile,
+                stats,
+            });
+            return;
+        }
         self.device.set_scissor(scissor_rect);
 
         if !alpha_batch_container.opaque_batches.is_empty()
@@ -4771,3 +4818,6 @@ mod tests {
         assert_eq!(tracker.get_damage_rect(3), Some(combined));
     }
 }
+
+#[cfg(all(test, feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+mod vulkan_tests;

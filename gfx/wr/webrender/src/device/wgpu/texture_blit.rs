@@ -197,6 +197,7 @@ impl RenderDevice {
         let draw = Draw {
             pipeline,
             bindings,
+            tile_textures: None,
             vertices: self.quad.clone(),
             instances: Some(InstanceSlice {
                 buffer: instances,
@@ -208,8 +209,7 @@ impl RenderDevice {
             count: 6,
             instance_count: 1,
             scissor: full,
-            viewport: full,
-            depth: 0.0..1.0,
+            viewport: DrawViewport::Pass,
         };
         let previous = self.pass.take();
         self.pass = Some(Pass {

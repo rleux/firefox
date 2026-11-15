@@ -270,7 +270,7 @@ fn select_adapter(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[test]
 fn recorded_errors_are_published_and_loss_has_priority() {
