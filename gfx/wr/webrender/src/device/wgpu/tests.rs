@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     pub(crate) static PASS_WITHOUT_ERROR_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static UNBOUND_PRIMITIVE_DRAWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
 struct Logger;
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -25,12 +26,16 @@ impl log::Log for Logger {
     fn flush(&self) {}
 }
 
-pub(super) fn device() -> Device {
+pub(crate) fn validation_logging() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         log::set_logger(&Logger).unwrap();
         log::set_max_level(log::LevelFilter::Error);
     });
+}
+
+pub(super) fn device() -> Device {
+    validation_logging();
     let device = Device::new(&Options {
         validation: true,
         ..Default::default()

@@ -252,6 +252,10 @@ impl TextureStore {
         Ok(&self.entry(handle)?.color.sampled)
     }
 
+    pub fn borrow_image(&self, handle: &TextureHandle) -> Result<&Texture, String> {
+        Ok(&self.entry(handle)?.color)
+    }
+
     pub fn image(&self, handle: &TextureHandle) -> Result<Arc<Texture>, String> {
         Ok(self.entry(handle)?.color.clone())
     }
@@ -266,6 +270,13 @@ impl TextureStore {
         Ok(())
     }
 
+    pub fn external_filter(rendering: ImageRendering) -> TextureFilter {
+        match rendering {
+            ImageRendering::Auto | ImageRendering::CrispEdges => TextureFilter::Linear,
+            ImageRendering::Pixelated => TextureFilter::Nearest,
+        }
+    }
+
     pub fn bind_external_image(
         &mut self,
         slot: TextureSlot,
@@ -276,12 +287,14 @@ impl TextureStore {
             .bound
             .get_mut(slot.0)
             .ok_or("Invalid Vulkan texture slot")?;
-        let filter = match rendering {
-            ImageRendering::Auto | ImageRendering::CrispEdges => TextureFilter::Linear,
-            ImageRendering::Pixelated => TextureFilter::Nearest,
-        };
+        let filter = Self::external_filter(rendering);
         *binding = Some(Binding::External { texture, filter });
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn all_slots_unbound(&self) -> bool {
+        self.bound.iter().all(Option::is_none)
     }
 
     pub fn reset_bindings(&mut self) {
@@ -300,14 +313,14 @@ impl TextureStore {
         }
     }
 
-    pub fn binding(&self, slot: usize) -> Option<Option<(Arc<Texture>, TextureFilter)>> {
+    pub fn binding(&self, slot: usize) -> Option<Option<(&Texture, TextureFilter)>> {
         self.bound.get(slot).map(|binding| {
             binding.as_ref().map(|binding| match binding {
                 Binding::Owned(id) => (
-                    self.entries[id].color.clone(),
+                    self.entries[id].color.as_ref(),
                     self.entries[id].color.filter,
                 ),
-                Binding::External { texture, filter } => (texture.clone(), *filter),
+                Binding::External { texture, filter } => (texture.as_ref(), *filter),
             })
         })
     }

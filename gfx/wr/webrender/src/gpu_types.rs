@@ -250,7 +250,7 @@ pub struct CompositeInstance {
     color: PremultipliedColorF,
 
     // Packed into a single vec4 (aParams)
-    _padding: f32,
+    pub(crate) texture_index: f32,
     color_space_or_uv_type: f32, // YuvColorSpace for YUV;
                                  // UV coordinate space for RGB
     yuv_format: f32,            // YuvFormat
@@ -283,7 +283,7 @@ impl CompositeInstance {
             rect,
             clip_rect,
             color,
-            _padding: 0.0,
+            texture_index: 0.0,
             color_space_or_uv_type: pack_as_float(UV_TYPE_NORMALIZED),
             yuv_format: 0.0,
             yuv_channel_bit_depth: 0.0,
@@ -313,7 +313,7 @@ impl CompositeInstance {
             rect,
             clip_rect,
             color,
-            _padding: 0.0,
+            texture_index: 0.0,
             color_space_or_uv_type: pack_as_float(uv_type),
             yuv_format: 0.0,
             yuv_channel_bit_depth: 0.0,
@@ -341,7 +341,7 @@ impl CompositeInstance {
             rect,
             clip_rect,
             color: PremultipliedColorF::WHITE,
-            _padding: 0.0,
+            texture_index: 0.0,
             color_space_or_uv_type: pack_as_float(yuv_color_space as u32),
             yuv_format: pack_as_float(yuv_format as u32),
             yuv_channel_bit_depth: pack_as_float(yuv_channel_bit_depth),
