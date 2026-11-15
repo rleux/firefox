@@ -185,6 +185,7 @@ for_xul = [
 ]
 webrender_debugger = ["webrender_bindings/debugger"]
 gecko_nightly = ["webrender_bindings/gecko_nightly"]
+webrender_vulkan = ["webrender_bindings/vulkan"]
 shell_windows = ["dep:shell_windows"]
 backgroundtaskregistrar = ["dep:backgroundtaskregistrar"]
 enable_tests = ["shell_windows?/enable_tests"]
