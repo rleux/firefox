@@ -198,6 +198,21 @@ impl Device {
         offset: i32,
         source_format: Option<ImageFormat>,
     ) -> Result<(), Failure> {
+        self.upload_texture_pooled(encoder, texture, mip_level, rect, data, stride, offset, source_format, None)
+    }
+
+    pub(super) fn upload_texture_pooled(
+        &self,
+        encoder: &Arc<core::command::CommandEncoder>,
+        texture: &Arc<core::resource::Texture>,
+        mip_level: u32,
+        rect: DeviceIntRect,
+        data: &[u8],
+        stride: Option<i32>,
+        offset: i32,
+        source_format: Option<ImageFormat>,
+        uploads: Option<&mut super::render_device::TextureUploads>,
+    ) -> Result<(), Failure> {
         encoder
             .same_device(&self.device)
             .map_err(Failure::from_error)?;
@@ -221,15 +236,19 @@ impl Device {
             return Err(Failure::validation("Vulkan upload source is too short"));
         }
         let swizzle = conversion(texture.descriptor().format, source_format)?;
-        let staging = self.create_buffer(&core::resource::BufferDescriptor {
+        let pooled = uploads.is_some();
+        let (staging, staging_offset) = match uploads {
+            Some(uploads) => uploads.allocate(self, layout.size).map_err(Failure::validation)?,
+            None => (self.create_buffer(&core::resource::BufferDescriptor {
             label: Some("WR texture upload".into()),
             size: layout.size,
             usage: wgt::BufferUsages::MAP_WRITE | wgt::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
-        })?;
+            })?, 0),
+        };
         {
             let mapping = staging
-                .get_mapped_range(0, Some(layout.size))
+                .get_mapped_range(staging_offset, Some(layout.size))
                 .map_err(Failure::from_error)?;
             let mut output = mapping.write_slice();
             for y in 0..size.height as usize {
@@ -248,12 +267,14 @@ impl Device {
             }
         }
         // MAP_WRITE maps this core buffer directly; unmap flushes without an Init staging copy.
-        staging.unmap();
+        if !pooled {
+            staging.unmap();
+        }
         encoder.copy_buffer_to_texture(
             &wgt::TexelCopyBufferInfo {
                 buffer: staging,
                 layout: wgt::TexelCopyBufferLayout {
-                    offset: 0,
+                    offset: staging_offset,
                     bytes_per_row: Some(layout.pitch),
                     rows_per_image: None,
                 },

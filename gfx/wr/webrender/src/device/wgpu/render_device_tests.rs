@@ -277,7 +277,7 @@ fn check_streamed_instances(primary_mapping: Option<bool>) {
         &draws[1].instances.as_ref().unwrap().buffer,
         &draws[2].instances.as_ref().unwrap().buffer
     ));
-    let pages = native.pass.as_ref().unwrap().instances.pages.clone();
+    let pages: Vec<_> = native.instances.pages.iter().map(|p| p.buffer.clone()).collect();
     assert_eq!(pages.iter().map(|page| page.size()).sum::<u64>(), if mapping.is_empty() { 96 } else { InstanceArena::PAGE_SIZE });
     assert_eq!(native.submitted, 0);
     GpuBackend::delete_program(&mut native, program);
@@ -285,9 +285,15 @@ fn check_streamed_instances(primary_mapping: Option<bool>) {
     GpuBackend::delete_buffer(&mut native, vertices);
     GpuBackend::delete_buffer(&mut native, instances);
     native.end_render_pass(StoreOp::Store).unwrap();
+    for page in &pages {
+        assert!(page.get_mapped_range(0, Some(page.size())).is_ok());
+    }
+    let commands = native.finish_encoder().unwrap();
+    assert!(native.instances.pages.is_empty());
     for page in pages {
         assert!(page.get_mapped_range(0, Some(page.size())).is_err());
     }
+    native.owner.submit(&[commands]).unwrap();
     native.end_frame().unwrap();
     let mut device = wr::Device {
         backend: Box::new(native),
@@ -641,7 +647,7 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
         VertexUsageHint::Stream,
     );
     let retained = Arc::downgrade(&native.pass.as_ref().unwrap().pending.last().unwrap().bindings);
-    let abandoned_page = Arc::downgrade(&native.pass.as_ref().unwrap().instances.pages[0]);
+    let abandoned_page = Arc::downgrade(&native.instances.pages[0].buffer);
     drop(previous);
     drop(initial);
     assert!(native
@@ -1046,6 +1052,10 @@ fn native_backend_failure_discards_deferred_passes_and_unsubmitted_work() {
         TextureFilter::Nearest,
         None,
     );
+    assert!(native.failure.get().is_none());
+    assert!(native.pass.is_some());
+    GpuBackend::end_render_pass(&mut native, StoreOp::Store);
+    GpuBackend::end_frame(&mut native);
     assert!(native.failure().is_some());
     assert!(native.pass.is_none());
     assert!(native.encoder.is_none());
@@ -1061,6 +1071,137 @@ fn native_backend_failure_discards_deferred_passes_and_unsubmitted_work() {
     wrapper.draw_indexed_triangles_instanced_u16(6, 1);
     assert!(wrapper.failure().is_some());
     wrapper.deinit();
+}
+
+#[test]
+#[ignore = "Requires Vulkan and Khronos validation"]
+fn native_backend_completion_publication_survives_concurrent_core_polling() {
+    use std::sync::atomic::AtomicBool;
+    let owner = Arc::new(device());
+    let mut backend = RenderDevice::new(owner.clone()).unwrap();
+    let stop = AtomicBool::new(false);
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                owner.poll().unwrap();
+                std::thread::yield_now();
+            }
+        });
+        let mut last = 0;
+        for _ in 0..128 {
+            backend.begin_frame().unwrap();
+            last = backend.end_frame().unwrap();
+        }
+        owner.wait_for(last).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while backend.completed.load(Ordering::Acquire) < last
+            && std::time::Instant::now() < deadline
+        {
+            owner.poll().unwrap();
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        assert!(backend.completed.load(Ordering::Acquire) >= last);
+    });
+    backend.deinit();
+    assert!(backend.failure().is_none());
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[cfg(all(target_os = "linux", feature = "debugger"))]
+#[test]
+#[ignore = "Requires native X11, Vulkan presentation and Khronos validation"]
+fn native_surface_capture_requests_are_consumed_without_output() {
+    use super::super::{surface_testing, Options, X11Window};
+    use crate::device::GpuBackend;
+
+    super::super::tests::validation_logging();
+    let window = Rc::new(unsafe { X11Window::new() });
+    let mut native = RenderDevice::new_windowed(&Options {
+        window: Some(window),
+        validation: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let draw = |native: &mut RenderDevice| {
+        native.begin_frame().unwrap();
+        native
+            .begin_render_pass(&pass(DeviceIntSize::new(64, 48)))
+            .unwrap();
+        native.end_render_pass(StoreOp::Store).unwrap();
+        native.end_frame().unwrap();
+    };
+
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    draw(&mut native);
+    let snapshot = native.textures.output().unwrap();
+    native.begin_frame().unwrap();
+    native.end_frame().unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &native.textures.output().unwrap()));
+    let mut pixels = [0; 12];
+    native
+        .capture_into(
+            snapshot,
+            DeviceIntRect::from_origin_and_size(
+                api::units::DeviceIntPoint::new(1, 1),
+                DeviceIntSize::new(3, 1),
+            ),
+            ImageFormat::BGRA8,
+            &mut pixels,
+        )
+        .unwrap();
+    assert_eq!(pixels, [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
+
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    native.begin_frame().unwrap();
+    native.end_frame().unwrap();
+    assert!(!GpuBackend::readback_ready(&native));
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    draw(&mut native);
+    assert!(GpuBackend::readback_ready(&native));
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    surface_testing::ACQUIRE.with(|s| s.set(Some(wgt::SurfaceStatus::Timeout)));
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    draw(&mut native);
+    assert!(GpuBackend::readback_ready(&native));
+
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    GpuBackend::set_surface_paused(&mut native, true).unwrap();
+    GpuBackend::set_surface_paused(&mut native, false).unwrap();
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+    GpuBackend::set_surface_paused(&mut native, true).unwrap();
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+    GpuBackend::set_surface_paused(&mut native, false).unwrap();
+    draw(&mut native);
+    assert!(!GpuBackend::readback_ready(&native));
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    draw(&mut native);
+    assert!(GpuBackend::readback_ready(&native));
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    native.begin_frame().unwrap();
+    assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+    native.owner.device.destroy();
+    assert!(native.operation(RenderDevice::end_frame).is_none());
+    assert!(!native.capture_pending);
+    assert!(!native.capture_this_frame);
+    assert!(!GpuBackend::readback_ready(&native));
+    GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
 
 #[test]
@@ -1084,6 +1225,102 @@ fn clear_draws_share_projection_and_stream_distinct_instances() {
         assert_ne!(first.offset, second.offset);
     }
     assert_eq!(native.clear_bindings.len(), 1);
+    native.end_render_pass(StoreOp::Store).unwrap();
+    native.end_frame().unwrap();
+    let mut wrapped = wr::Device {
+        backend: Box::new(native),
+        pending_state: RenderState::default(),
+        #[cfg(debug_assertions)]
+        pipeline_bound: false,
+    };
+    assert_eq!(pixels(&mut wrapped, size),
+        [255u8, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255].repeat(2));
+    wrapped.deinit();
+}
+
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn passes_never_read_device_errors_and_failed_frames_do_not_submit() {
+    use crate::device::GpuBackend;
+    use super::super::tests::PASS_WITHOUT_ERROR_READS;
+
+    struct PassGuard;
+    impl PassGuard {
+        fn new() -> Self {
+            assert!(!PASS_WITHOUT_ERROR_READS.replace(true));
+            Self
+        }
+    }
+    impl Drop for PassGuard {
+        fn drop(&mut self) {
+            PASS_WITHOUT_ERROR_READS.set(false);
+        }
+    }
+
+    for failure in 0..3 {
+        let owner = Arc::new(device());
+        let mut native = RenderDevice::new(owner.clone()).unwrap();
+        native.begin_frame().unwrap();
+        {
+            let _guard = PassGuard::new();
+            GpuBackend::begin_render_pass(&mut native, &pass(DeviceIntSize::new(4, 2)));
+            GpuBackend::clear_rect(&mut native,
+                DeviceIntRect::from_size(DeviceIntSize::new(4, 2)).cast_unit(),
+                Some([1., 0., 0., 1.]), None);
+            if failure == 1 {
+                let _invalid = owner.create_buffer(&core::resource::BufferDescriptor {
+                    label: None, size: 4, usage: wgt::BufferUsages::empty(),
+                    mapped_at_creation: false,
+                }).unwrap();
+                // Do real work after the error, without reading the error store.
+                GpuBackend::clear_rect(&mut native,
+                    DeviceIntRect::from_size(DeviceIntSize::new(2, 1)).cast_unit(),
+                    Some([0., 1., 0., 1.]), None);
+            } else if failure == 2 {
+                owner.device.destroy();
+                let _invalid = owner.create_command_encoder("lost pass").unwrap();
+            }
+            GpuBackend::end_render_pass(&mut native, StoreOp::Store);
+            assert!(native.failure().is_none());
+        }
+        GpuBackend::end_frame(&mut native);
+        if failure == 0 {
+            assert!(native.submitted > 0);
+            assert!(native.failure().is_none());
+        } else {
+            assert_eq!(native.submitted, 0);
+            assert!(native.failure().is_some());
+            assert!(native.pass.is_none());
+            assert!(native.encoder.is_none());
+            assert!(!GpuBackend::readback_ready(&native));
+        }
+        GpuBackend::deinit(&mut native);
+    }
+}
+
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn instance_ranges_remain_disjoint_across_render_passes() {
+    let owner = Arc::new(device());
+    let primary = owner.features().contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS);
+    let mut native = RenderDevice::new(owner).unwrap();
+    let size = DeviceIntSize::new(4, 2);
+    native.begin_frame().unwrap();
+    native.begin_render_pass(&pass(size)).unwrap();
+    native.clear_target(Some([1., 0., 0., 1.]), None,
+        Some(DeviceIntRect::from_size(DeviceIntSize::new(2, 2)).cast_unit())).unwrap();
+    let first = native.instances.pages[0].buffer.clone();
+    native.end_render_pass(StoreOp::Store).unwrap();
+    native.begin_render_pass(&RenderPassDescriptor { color_load: LoadOp::Load, ..pass(size) }).unwrap();
+    native.clear_target(Some([0., 1., 0., 1.]), None,
+        Some(DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(2, 0), DeviceIntSize::new(2, 2)).cast_unit())).unwrap();
+    let second = native.pass.as_ref().unwrap().pending[0].instances.as_ref().unwrap();
+    if primary {
+        assert!(Arc::ptr_eq(&first, &second.buffer));
+        assert_eq!(second.offset, 32);
+    }
     native.end_render_pass(StoreOp::Store).unwrap();
     native.end_frame().unwrap();
     let mut wrapped = wr::Device {
