@@ -226,6 +226,8 @@ fn check_instance_pages(primary: bool) {
     let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
     let pipelines = [pipeline(&owner, false), pipeline(&owner, true)];
     let mut readbacks = Vec::new();
+    let mut pool = InstancePool::default();
+    let mut previous_page = None;
     for epoch in 0..3 {
         let mut arena = InstanceArena::default();
         let mut slices = Vec::new();
@@ -256,27 +258,31 @@ fn check_instance_pages(primary: bool) {
                 0,
                 255,
             ]);
-            slices.push((mask, arena.append(&owner, &source).unwrap()));
+            slices.push((mask, arena.append(&owner, &mut pool, &source).unwrap()));
             source.fill(0xDD);
         }
+        if let Some(previous) = &previous_page {
+            assert_eq!(Arc::ptr_eq(previous, &slices[0].1.buffer), primary);
+        }
+        previous_page = Some(slices[0].1.buffer.clone());
         assert!(Arc::ptr_eq(&slices[2].1.buffer, &slices[3].1.buffer));
-        assert_eq!(slices[3].1.offset, 16);
-        let padding = arena.append(&owner, &[0xDA; 36]).unwrap();
-        let aligned = arena.append(&owner, &[0xBC; 16]).unwrap();
+        assert_eq!(slices[3].1.offset, if primary { slices[2].1.offset + slices[2].1.size } else { 16 });
+        let padding = arena.append(&owner, &mut pool, &[0xDA; 36]).unwrap();
+        let aligned = arena.append(&owner, &mut pool, &[0xBC; 16]).unwrap();
         assert_eq!(aligned.offset % wgt::MAP_ALIGNMENT, 0);
         if Arc::ptr_eq(&padding.buffer, &aligned.buffer) {
             assert_eq!(aligned.offset, padding.offset + 40);
         }
         let large = arena
-            .append(&owner, &vec![0xAB; InstanceArena::PAGE_SIZE as usize + 4])
+            .append(&owner, &mut pool, &vec![0xAB; InstanceArena::PAGE_SIZE as usize + 4])
             .unwrap();
         assert_eq!(large.buffer.size(), InstanceArena::PAGE_SIZE + 4);
         assert_eq!(large.offset, 0);
         let pages = arena.pages.clone();
-        arena.seal(&owner).unwrap();
-        let split = arena.append(&owner, &[0xCE; 16]).unwrap();
+        arena.seal(&owner, &mut pool).unwrap();
+        let split = arena.append(&owner, &mut pool, &[0xCE; 16]).unwrap();
         assert_eq!(split.offset, 0);
-        assert_eq!(split.buffer.size(), 16);
+        assert_eq!(split.buffer.size(), if primary { InstanceArena::PAGE_SIZE } else { 16 });
         assert!(pages.iter().all(|page| !Arc::ptr_eq(page, &split.buffer)));
         drop(split);
         for page in &pages {
@@ -326,23 +332,28 @@ fn check_instance_pages(primary: bool) {
         drop(aligned);
         drop(large);
         let index = owner.submit(&[finish(&encoder)]).unwrap();
+        pool.submitted();
+        owner.wait_for(index).unwrap();
         readbacks.push((readback.map(&owner, index).unwrap(), expected));
     }
     for (mut readback, expected) in readbacks {
         assert_eq!(readback.wait(&owner).unwrap(), expected);
     }
+    let mut pool = InstancePool::default();
     let mut alignment = InstanceArena::default();
-    let tiny = alignment.append(&owner, &[0xDD; 36]).unwrap();
-    assert_eq!(tiny.buffer.size(), 36);
-    let overflow = alignment.append(&owner, &[0xCC; 36]).unwrap();
-    let padded = alignment.append(&owner, &[0xBB; 16]).unwrap();
+    let tiny = alignment.append(&owner, &mut pool, &[0xDD; 36]).unwrap();
+    assert_eq!(tiny.buffer.size(), if primary { InstanceArena::PAGE_SIZE } else { 36 });
+    let overflow = alignment.append(&owner, &mut pool, &[0xCC; 36]).unwrap();
+    let padded = alignment.append(&owner, &mut pool, &[0xBB; 16]).unwrap();
     assert!(Arc::ptr_eq(&overflow.buffer, &padded.buffer));
-    assert_eq!(padded.offset, 40);
-    assert_eq!(alignment.pages.len(), 2);
-    assert_eq!(alignment.pages.iter().map(|p| p.size()).sum::<u64>(), 108);
+    assert_eq!(overflow.offset, if primary { 40 } else { 0 });
+    assert_eq!(padded.offset, if primary { 80 } else { 40 });
+    assert_eq!(alignment.pages.len(), if primary { 1 } else { 2 });
+    assert_eq!(alignment.pages.iter().map(|p| p.size()).sum::<u64>(), if primary { InstanceArena::PAGE_SIZE } else { 108 });
     drop((alignment, tiny, overflow, padded));
+    let mut pool = InstancePool::default();
     let mut arena = InstanceArena::default();
-    let slice = arena.append(&owner, &[0xAC; 32]).unwrap();
+    let slice = arena.append(&owner, &mut pool, &[0xAC; 32]).unwrap();
     let abandoned = Arc::downgrade(&slice.buffer);
     drop(slice);
     drop(arena);
@@ -365,18 +376,20 @@ fn native_instance_pages_preserve_primitive_mask_data_with_staging() {
 
 #[test]
 #[ignore = "Requires Vulkan and Khronos validation"]
-fn native_instance_pages_allocate_exactly_and_bound_growth() {
+fn native_instance_pages_pack_draws_and_bound_growth() {
     let owner = device();
     let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let primary = owner.features().contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS);
     for cap in [1024, 4096, 16384, 65536] {
+        let mut pool = InstancePool::default();
         let mut arena = InstanceArena {
             page_size: Some(cap),
             ..Default::default()
         };
-        assert!(arena.append(&owner, &[]).is_err());
+        assert!(arena.append(&owner, &mut pool, &[]).is_err());
         assert!(arena.pages.is_empty());
-        let first = arena.append(&owner, &[0xCC; 36]).unwrap();
-        assert_eq!(first.buffer.size(), 36);
+        let first = arena.append(&owner, &mut pool, &[0xCC; 36]).unwrap();
+        assert_eq!(first.buffer.size(), if primary { cap } else { 36 });
         let mut aligned_bytes = 40;
         for i in 0..2000 {
             let size = if i == 137 {
@@ -384,7 +397,7 @@ fn native_instance_pages_allocate_exactly_and_bound_growth() {
             } else {
                 [16, 32, 36, 64][i % 4]
             };
-            let slice = arena.append(&owner, &vec![0xBB; size as usize]).unwrap();
+            let slice = arena.append(&owner, &mut pool, &vec![0xBB; size as usize]).unwrap();
             aligned_bytes += (size + 7) / 8 * 8;
             assert_eq!(slice.offset % wgt::MAP_ALIGNMENT, 0);
             assert!(slice.offset + slice.size <= slice.buffer.size());
@@ -398,10 +411,39 @@ fn native_instance_pages_allocate_exactly_and_bound_growth() {
             allocated,
             aligned_bytes
         );
-        arena.seal(&owner).unwrap();
-        let fresh = arena.append(&owner, &[0xAA; 16]).unwrap();
-        assert_eq!(fresh.buffer.size(), 16);
+        arena.seal(&owner, &mut pool).unwrap();
+        let fresh = arena.append(&owner, &mut pool, &[0xAA; 16]).unwrap();
+        assert_eq!(fresh.buffer.size(), if primary { cap } else { 16 });
         assert!(!Arc::ptr_eq(&first.buffer, &fresh.buffer));
     }
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+
+#[test]
+#[ignore = "Requires Vulkan primary mapping and Khronos validation"]
+fn instance_pool_reuses_only_completed_mappings() {
+    let owner = device();
+    assert!(owner.features().contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS));
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut pool = InstancePool::default();
+    let mut arena = InstanceArena::default();
+    let first = arena.append(&owner, &mut pool, &[0xAB; 32]).unwrap();
+    arena.seal(&owner, &mut pool).unwrap();
+    assert!(pool.take(InstanceArena::PAGE_SIZE).is_none());
+    let second = arena.append(&owner, &mut pool, &[0xCD; 32]).unwrap();
+    assert!(!Arc::ptr_eq(&first.buffer, &second.buffer));
+    let index = owner.submit(&[]).unwrap();
+    pool.submitted();
+    owner.wait_for(index).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.reusable[0].ready.load(Ordering::Acquire) == 0 {
+        owner.poll().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let reused = pool.take(InstanceArena::PAGE_SIZE).unwrap();
+    assert!(Arc::ptr_eq(&first.buffer, &reused));
+    reused.get_mapped_range(0, Some(32)).unwrap().write_slice().copy_from_slice(&[0xCD; 32]);
+    reused.unmap();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }

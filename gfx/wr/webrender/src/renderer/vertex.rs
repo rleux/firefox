@@ -348,52 +348,22 @@ impl VertexDataTextures {
         }
     }
 
-    fn upload(&mut self, device: &mut Device, pbo_pool: &mut UploadBufferPool, frame: &mut Frame) {
-        let mut texture_uploader = device.upload_texture(pbo_pool);
-        self.prim_header_f_texture.update(
-            device,
-            &mut texture_uploader,
-            &mut frame.prim_headers.headers_float,
-        );
-        self.prim_header_i_texture.update(
-            device,
-            &mut texture_uploader,
-            &mut frame.prim_headers.headers_int,
-        );
-        self.transforms_texture
-            .update(device, &mut texture_uploader, &mut frame.transform_palette);
-        self.render_task_texture.update(
-            device,
-            &mut texture_uploader,
-            &mut frame.render_tasks.task_data,
-        );
-
-        // Flush and drop the texture uploader now, so that
-        // we can borrow the textures to bind them.
-        texture_uploader.flush(device);
-    }
-
-    fn bind(&self, device: &mut Device) {
-        device.bind_texture(
-            super::TextureSampler::PrimitiveHeadersF,
-            self.prim_header_f_texture.texture(),
-            Swizzle::default(),
-        );
-        device.bind_texture(
-            super::TextureSampler::PrimitiveHeadersI,
-            self.prim_header_i_texture.texture(),
-            Swizzle::default(),
-        );
-        device.bind_texture(
-            super::TextureSampler::TransformPalette,
-            self.transforms_texture.texture(),
-            Swizzle::default(),
-        );
-        device.bind_texture(
-            super::TextureSampler::RenderTasks,
-            self.render_task_texture.texture(),
-            Swizzle::default(),
-        );
+    fn upload<'a>(
+        &'a mut self, device: &mut Device, uploader: &mut TextureUploader<'a>,
+        frame: &mut Frame, changed: [bool; 4],
+    ) {
+        if changed[0] {
+            self.prim_header_f_texture.update(device, uploader, &mut frame.prim_headers.headers_float);
+        }
+        if changed[1] {
+            self.prim_header_i_texture.update(device, uploader, &mut frame.prim_headers.headers_int);
+        }
+        if changed[2] {
+            self.transforms_texture.update(device, uploader, &mut frame.transform_palette);
+        }
+        if changed[3] {
+            self.render_task_texture.update(device, uploader, &mut frame.render_tasks.task_data);
+        }
     }
 
     pub fn size_in_bytes(&self) -> usize {
@@ -481,8 +451,8 @@ struct VertexDataContents {
 
 impl VertexDataContents {
     /// Compares the frame's vertex data against the last upload and records it.
-    /// Returns true if anything differs and the textures must be re-uploaded.
-    fn record_if_changed(&mut self, frame: &Frame) -> bool {
+    /// Returns which tables must be uploaded, in binding order.
+    fn record_if_changed(&mut self, frame: &Frame, independent: bool) -> [bool; 4] {
         // Collected into an array rather than chained with `||` so that every
         // buffer is compared and records its contents, not just those up to
         // the first one that changed.
@@ -490,10 +460,10 @@ impl VertexDataContents {
             self.prim_header_f.record_if_changed(&frame.prim_headers.headers_float),
             self.prim_header_i.record_if_changed(&frame.prim_headers.headers_int),
             self.transforms.record_if_changed(&frame.transform_palette),
-            self.render_tasks.record_if_changed(&frame.render_tasks.task_data),
-        ].contains(&true);
+            !independent && self.render_tasks.record_if_changed(&frame.render_tasks.task_data),
+        ];
 
-        let dirty = changed || !self.initialized;
+        let dirty = if self.initialized { changed } else { [true; 4] };
         self.initialized = true;
         dirty
     }
@@ -506,8 +476,8 @@ impl VertexDataContents {
     }
 }
 
-/// A ring of vertex data texture sets, of which one is bound at a time. The
-/// ring rotates on upload so that we avoid writing to a texture the GPU may
+/// Rings of vertex data textures, advanced together on GL or per table on Vulkan.
+/// Each ring rotates on upload so that we avoid writing to a texture the GPU may
 /// still be sampling from an earlier frame (see `VERTEX_DATA_TEXTURE_COUNT`).
 ///
 /// A copy of the data last uploaded is retained so that a frame producing
@@ -518,13 +488,15 @@ impl VertexDataContents {
 /// video surface updates during direct scanout.
 pub struct VertexDataRing {
     sets: Vec<VertexDataTextures>,
-    /// Index of the set holding the data currently on the GPU.
-    current: usize,
+    /// Each table keeps its last written slot until its own contents change.
+    current: [usize; 4],
+    independent: bool,
     last_upload: VertexDataContents,
+    task_slots: [LastUpload; super::VERTEX_DATA_TEXTURE_COUNT],
 }
 
 impl VertexDataRing {
-    pub fn new() -> Self {
+    pub fn new(independent: bool) -> Self {
         let count = super::VERTEX_DATA_TEXTURE_COUNT;
         let mut sets = Vec::with_capacity(count);
         for _ in 0 .. count {
@@ -534,9 +506,41 @@ impl VertexDataRing {
         VertexDataRing {
             sets,
             // Start at the end so that the first upload rotates onto set 0.
-            current: count - 1,
+            current: [count - 1; 4],
+            independent,
             last_upload: VertexDataContents::default(),
+            task_slots: Default::default(),
         }
+    }
+
+    // Tiny task tables recur when frames alternate between scroll and repaint.
+    // Rebind an identical live slot. Only misses write and rotate the texture.
+    fn select_tasks(&mut self, tasks: &[RenderTaskData], first: bool) -> bool {
+        let current = self.current[3];
+        let count = self.task_slots.len();
+        if tasks.is_empty() {
+            if first {
+                self.current[3] = 0;
+            }
+            return first;
+        }
+        if mem::size_of_val(tasks) <= MAX_TRACKED_UPLOAD_BYTES {
+            // RenderTaskData contains one array of initialized floats and no padding.
+            const _: () = assert!(mem::size_of::<RenderTaskData>() == mem::size_of::<[f32; 8]>());
+            let bytes = unsafe {
+                std::slice::from_raw_parts(tasks.as_ptr().cast::<u8>(), mem::size_of_val(tasks))
+            };
+            for delta in 0..count {
+                let index = (current + count - delta) % count;
+                let slot = &self.task_slots[index];
+                if slot.valid && slot.bytes == bytes {
+                    self.current[3] = index;
+                    return false;
+                }
+            }
+        }
+        self.current[3] = (current + 1) % count;
+        self.task_slots[self.current[3]].record_if_changed(tasks)
     }
 
     /// Uploads the frame's vertex data if it differs from the last upload, and
@@ -547,20 +551,54 @@ impl VertexDataRing {
         pbo_pool: &mut UploadBufferPool,
         frame: &mut Frame,
     ) -> bool {
-        let uploaded = self.last_upload.record_if_changed(frame);
-
+        let first = !self.last_upload.initialized;
+        let mut changed = self.last_upload.record_if_changed(frame, self.independent);
+        if self.independent {
+            changed[3] = self.select_tasks(&frame.render_tasks.task_data, first);
+        }
+        let uploaded = changed.contains(&true);
         if uploaded {
-            // Only rotate when we are actually going to write. The rotation
-            // exists to avoid stalling on a texture the GPU may still be
-            // sampling; if we don't write there is no such hazard, and the set
-            // written last already holds the correct data.
-            self.current = (self.current + 1) % super::VERTEX_DATA_TEXTURE_COUNT;
-            self.sets[self.current].upload(device, pbo_pool, frame);
+            // Preserve GL's existing whole-set rotation. Vulkan rotates only tables
+            // that will be written, so unchanged tables retain both pixels and identity.
+            if !self.independent { changed = [true; 4]; }
+            let rotate = if self.independent { 3 } else { 4 };
+            for (slot, &dirty) in self.current[..rotate].iter_mut().zip(&changed) {
+                if dirty { *slot = (*slot + 1) % self.sets.len(); }
+            }
+            let mut uploader = device.upload_texture(pbo_pool);
+            let current = self.current;
+            for (index, set) in self.sets.iter_mut().enumerate() {
+                let selected = std::array::from_fn(|i| changed[i] && current[i] == index);
+                if selected.contains(&true) {
+                    set.upload(device, &mut uploader, frame, selected);
+                }
+            }
+            uploader.flush(device);
         }
 
-        self.sets[self.current].bind(device);
+        use super::TextureSampler::*;
+        for (sampler, texture) in [
+            (PrimitiveHeadersF, self.sets[self.current[0]].prim_header_f_texture.texture()),
+            (PrimitiveHeadersI, self.sets[self.current[1]].prim_header_i_texture.texture()),
+            (TransformPalette, self.sets[self.current[2]].transforms_texture.texture()),
+            (RenderTasks, self.sets[self.current[3]].render_task_texture.texture()),
+        ] {
+            device.bind_texture(sampler, texture, Swizzle::default());
+        }
 
         uploaded
+    }
+
+    #[cfg(all(feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+    pub(super) fn primitive_table(&self, sampler: super::TextureSampler) -> Option<&Texture> {
+        use super::TextureSampler::*;
+        match sampler {
+            PrimitiveHeadersF => self.sets[self.current[0]].prim_header_f_texture.texture.as_ref(),
+            PrimitiveHeadersI => self.sets[self.current[1]].prim_header_i_texture.texture.as_ref(),
+            TransformPalette => self.sets[self.current[2]].transforms_texture.texture.as_ref(),
+            RenderTasks => self.sets[self.current[3]].render_task_texture.texture.as_ref(),
+            _ => unreachable!("not a vertex data table"),
+        }
     }
 
     /// GPU memory consumed by the textures in the ring.
@@ -571,6 +609,7 @@ impl VertexDataRing {
     /// CPU memory consumed by the retained copy of the last upload.
     pub fn cpu_size_in_bytes(&self) -> usize {
         self.last_upload.size_in_bytes()
+            + self.task_slots.iter().map(LastUpload::size_in_bytes).sum::<usize>()
     }
 
     pub fn deinit(&mut self, device: &mut Device) {
@@ -817,7 +856,23 @@ impl ops::Index<VertexArrayKind> for RendererVAOs {
 
 #[cfg(test)]
 mod tests {
-    use super::LastUpload;
+    use super::{LastUpload, RenderTaskData, VertexDataRing};
+
+    #[test]
+    fn task_ring_reuses_only_resident_versions() {
+        let mut ring = VertexDataRing::new(true);
+        let mut select = |value: f32, first| {
+            let tasks = [RenderTaskData { data: [value; 8] }];
+            let write = ring.select_tasks(&tasks, first);
+            (write, ring.current[3])
+        };
+        assert_eq!(select(1.0, true), (true, 0));
+        assert_eq!(select(2.0, false), (true, 1));
+        assert_eq!(select(1.0, false), (false, 0));
+        assert_eq!(select(3.0, false), (true, 1));
+        assert_eq!(select(2.0, false), (true, 2));
+        assert_eq!(select(1.0, false), (false, 0));
+    }
 
     #[test]
     fn last_upload_empty_then_same_data_is_dirty() {
