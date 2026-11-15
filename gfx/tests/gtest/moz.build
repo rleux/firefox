@@ -31,6 +31,7 @@ UNIFIED_SOURCES += [
     "TestQcms.cpp",
     "TestRegion.cpp",
     "TestRemoteTextureMap.cpp",
+    "TestRenderExternalBuffer.cpp",
     "TestShapeText8Bit.cpp",
     "TestSkipChars.cpp",
     "TestTextures.cpp",
