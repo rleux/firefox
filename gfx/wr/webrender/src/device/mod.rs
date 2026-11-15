@@ -12,6 +12,11 @@ mod gl;
 pub mod query;
 mod types;
 mod upload;
+#[cfg(all(
+    feature = "vulkan",
+    any(target_os = "linux", target_os = "windows", target_os = "android")
+))]
+pub mod wgpu;
 
 #[cfg(feature = "capture")]
 use api::{ExternalTextureHandle, ImageDescriptor};
@@ -65,6 +70,8 @@ impl GlBackendConfig {
         }
     }
 }
+
+pub(crate) const TILE_TEXTURES: usize = 16;
 
 /// A graphics API backend. Resources are created and destroyed through it,
 /// and all drawing happens inside a render pass with a pipeline bound.
