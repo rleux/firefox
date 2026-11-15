@@ -296,6 +296,13 @@ impl TextureStore {
         Ok(())
     }
 
+    pub fn clear_external_bindings(&mut self) {
+        for binding in &mut self.bound {
+            if matches!(binding, Some(Binding::External { .. })) {
+                *binding = None;
+            }
+        }
+    }
     #[cfg(test)]
     pub fn all_slots_unbound(&self) -> bool {
         self.bound.iter().all(Option::is_none)
