@@ -404,6 +404,9 @@ fn native_loss_is_observed_before_submission_and_callbacks_still_run() {
     assert_eq!(device.failure().unwrap().kind, ErrorType::DeviceLost);
 }
 
+#[path = "pipeline_tests.rs"]
+mod pipelines;
+
 #[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
 fn native_buffer_errors_are_reported_at_submission() {
