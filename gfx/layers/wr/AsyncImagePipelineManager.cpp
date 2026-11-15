@@ -754,6 +754,16 @@ void AsyncImagePipelineManager::NotifyPipelinesUpdated(
                         &AsyncImagePipelineManager::ProcessPipelineUpdates));
 }
 
+void AsyncImagePipelineManager::NotifyGpuCompleted(
+    wr::RenderedFrameId aCompletedFrame) {
+  MOZ_RELEASE_ASSERT(wr::RenderThread::IsInRenderThread());
+  MOZ_ASSERT(mLastCompletedFrameId <= aCompletedFrame.mId);
+  mLastCompletedFrameId = aCompletedFrame.mId;
+  layers::CompositorThread()->Dispatch(
+      NewRunnableMethod("ProcessCompletedFrames", this,
+                        &AsyncImagePipelineManager::ProcessPipelineUpdates));
+}
+
 void AsyncImagePipelineManager::ProcessPipelineUpdates() {
   MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 

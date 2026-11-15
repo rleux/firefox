@@ -90,6 +90,8 @@ class AsyncImagePipelineManager final {
   // make this public because we need to invoke it from other places.
   void ProcessPipelineUpdates();
 
+  void NotifyGpuCompleted(wr::RenderedFrameId aCompletedFrame);
+
   TimeStamp GetCompositionTime() const { return mCompositionTime; }
   CompositionOpportunityId GetCompositionOpportunityId() const {
     return mCompositionOpportunityId;
