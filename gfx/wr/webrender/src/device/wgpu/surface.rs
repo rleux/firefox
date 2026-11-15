@@ -229,7 +229,6 @@ impl Surface {
         let Some(window) = &self.window else {
             return Err("No Vulkan window is attached".into());
         };
-        self.owner.check().map_err(|e| e.to_string())?;
         if size.contains(&0) {
             window.raw.unconfigure();
             self.config = None;
@@ -250,7 +249,6 @@ impl Surface {
             .raw
             .configure(&self.owner.device, &config)
             .map_err(|e| e.to_string())?;
-        self.owner.check().map_err(|e| e.to_string())?;
         self.config = Some(config);
         self.reconfigure = false;
         Ok(())
@@ -336,11 +334,10 @@ impl Surface {
             .raw
             .get_current_texture()
             .map_err(|e| e.to_string())?;
-        self.owner.check().map_err(|e| e.to_string())?;
         if let Some(texture) = output.texture {
             self.suboptimal =
                 injected_suboptimal || matches!(output.status, wgt::SurfaceStatus::Suboptimal);
-            let image = Image::from_surface(&self.owner, texture)?;
+            let image = Image::from_surface(texture);
             self.acquired = Some(image.clone());
             Ok(Some(image))
         } else {
@@ -359,7 +356,6 @@ impl Surface {
             .raw
             .present()
             .map_err(|e| e.to_string())?;
-        self.owner.check().map_err(|e| e.to_string())?;
         #[cfg(test)]
         let result = testing::present_status().unwrap_or(result);
         let suboptimal = matches!(result, wgt::SurfaceStatus::Suboptimal);
@@ -387,7 +383,6 @@ impl Surface {
             }
             self.config = None;
         }
-        self.owner.check().map_err(|e| e.to_string())?;
         self.paused = paused;
         self.outcome = None;
         Ok(())
@@ -407,9 +402,8 @@ impl Surface {
             self.config = None;
             self.options = options;
             self.outcome = None;
-            return self.owner.check().map_err(|e| e.to_string());
+            return Ok(());
         }
-        self.owner.check().map_err(|e| e.to_string())?;
         let replacement = window
             .map(|window| -> Result<WindowSurface, String> {
                 let expected = self
@@ -431,7 +425,6 @@ impl Surface {
         if let Some(window) = &self.window {
             window.raw.unconfigure();
         }
-        self.owner.check().map_err(|e| e.to_string())?;
         self.window = replacement;
         self.config = None;
         self.options = options;
@@ -454,7 +447,6 @@ impl Surface {
             self.readback = true;
             self.reconfigure = true;
         }
-        self.owner.check().map_err(|e| e.to_string())?;
         self.window
             .as_ref()
             .map(|window| {
@@ -497,7 +489,6 @@ impl Surface {
             aspect: wgt::TextureAspect::All,
         };
         encoder.copy_texture_to_texture(&info(image), &info(&result), &image.size());
-        self.owner.check().map_err(|e| e.to_string())?;
         Ok(result)
     }
 }

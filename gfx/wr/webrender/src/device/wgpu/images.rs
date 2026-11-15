@@ -70,7 +70,6 @@ impl Image {
                 ..Default::default()
             }));
         }
-        owner.check().map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
             raw,
             sampled,
@@ -78,18 +77,14 @@ impl Image {
             filter,
         }))
     }
-    pub fn from_surface(
-        owner: &Device,
-        raw: Arc<core::resource::Texture>,
-    ) -> Result<Arc<Self>, String> {
+    pub fn from_surface(raw: Arc<core::resource::Texture>) -> Arc<Self> {
         let view = raw.create_view(&Default::default());
-        owner.check().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             raw,
             sampled: view.clone(),
             levels: smallvec::smallvec![view],
             filter: TextureFilter::Nearest,
-        }))
+        })
     }
     pub fn size(&self) -> wgt::Extent3d {
         self.raw.descriptor().size

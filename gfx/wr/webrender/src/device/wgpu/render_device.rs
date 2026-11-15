@@ -352,6 +352,7 @@ pub(in crate::device) struct RenderDevice {
     primitives: PrimitivePipelines,
     bindings: BindingCache,
     projections: ProjectionCache,
+    pending_mipmaps: Vec<Arc<Image>>,
     blit_pipelines: crate::internal_types::FastHashMap<wgt::TextureFormat, Arc<DrawPipeline>>,
     clear_bindings: Vec<(DeviceIntSize, Arc<core::binding_model::BindGroup>)>,
     clear_pipelines: crate::internal_types::FastHashMap<
@@ -440,6 +441,7 @@ impl RenderDevice {
             primitives: PrimitivePipelines::default(),
             bindings: BindingCache::default(),
             projections: ProjectionCache::default(),
+            pending_mipmaps: Vec::new(),
             blit_pipelines: Default::default(),
             clear_pipelines: Default::default(),
             clear_bindings: Vec::new(),
@@ -501,6 +503,7 @@ impl RenderDevice {
                 self.texture_uploads = TextureUploads::default();
                 self.bindings = BindingCache::default();
                 self.projections = ProjectionCache::default();
+                self.pending_mipmaps.clear();
                 self.tiles = TileCache::default();
                 self.primitives = PrimitivePipelines::default();
                 self.inside_frame = false;
@@ -704,6 +707,7 @@ impl RenderDevice {
         Ok(())
     }
     fn flush_pass(&mut self, depth_store: StoreOp) -> Result<()> {
+        self.flush_mipmaps()?;
         let Some(mut pass) = self.pass.take() else {
             return Ok(());
         };
@@ -1158,13 +1162,16 @@ impl RenderDevice {
         format: Option<ImageFormat>,
         data: &[u8],
     ) -> Result<()> {
-        self.flush_pass(StoreOp::Store)?;
+        if self.pass.as_ref().is_some_and(|p| !p.started || !p.pending.is_empty()) {
+            self.flush_pass(StoreOp::Store)?;
+        }
         let image = self.textures.image(texture)?;
         let encoder = self.commands()?;
         self.owner
             .upload_texture_pooled(&encoder, &image.raw, 0, rect, data, stride, 0, format, Some(&mut self.texture_uploads))
             .map_err(|e| e.to_string())?;
-        self.generate_mipmaps(&image)
+        self.schedule_mipmaps(image);
+        Ok(())
     }
     pub fn upload_texture_immediate(&mut self, texture: &Texture, data: &[u8]) -> Result<()> {
         self.upload_texture_region(
@@ -1182,7 +1189,7 @@ impl RenderDevice {
         used: usize,
         chunks: &[UploadChunk<'_>],
     ) -> Result<()> {
-        if !chunks.is_empty() {
+        if !chunks.is_empty() && self.pass.as_ref().is_some_and(|p| !p.started || !p.pending.is_empty()) {
             self.flush_pass(StoreOp::Store)?;
         }
         let encoder = self.commands()?;
@@ -1208,7 +1215,7 @@ impl RenderDevice {
             }
         }
         for image in images {
-            self.generate_mipmaps(&image)?;
+            self.schedule_mipmaps(image);
         }
         Ok(())
     }
