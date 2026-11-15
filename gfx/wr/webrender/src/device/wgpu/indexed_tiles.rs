@@ -45,6 +45,9 @@ impl RenderDevice {
         debug_assert!(instances
             .iter()
             .all(|tile| (tile.texture_index as usize) < textures.len()));
+        if self.skipped_pass {
+            return Ok(());
+        }
         let pass = self.pass.as_mut().ok_or("No Vulkan tile pass")?;
         let Some(scissor) = pass
             .scissor
