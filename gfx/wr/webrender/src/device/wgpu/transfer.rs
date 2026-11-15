@@ -349,6 +349,7 @@ impl Readback {
         device: &Device,
         submission: core::SubmissionIndex,
     ) -> Result<PendingReadback, Failure> {
+        let _queue_access = device.queue_access();
         self.buffer
             .same_device(&device.device)
             .map_err(Failure::from_error)?;
