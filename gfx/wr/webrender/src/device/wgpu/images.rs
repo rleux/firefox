@@ -4,11 +4,12 @@
 
 use super::{core, wgt, Device, TextureFilter};
 use std::sync::Arc;
+use smallvec::SmallVec;
 
 pub(super) struct Image {
     pub raw: Arc<core::resource::Texture>,
     pub sampled: Arc<core::resource::TextureView>,
-    pub levels: Vec<Arc<core::resource::TextureView>>,
+    pub levels: SmallVec<[Arc<core::resource::TextureView>; 1]>,
     pub filter: TextureFilter,
 }
 
@@ -54,7 +55,7 @@ impl Image {
             })
             .map_err(|e| e.to_string())?;
         let sampled = raw.create_view(&Default::default());
-        let mut levels = Vec::with_capacity(mip_level_count as usize);
+        let mut levels = SmallVec::with_capacity(mip_level_count as usize);
         for mip in 0..mip_level_count {
             if mip_level_count == 1 {
                 levels.push(sampled.clone());
@@ -75,6 +76,19 @@ impl Image {
             sampled,
             levels,
             filter,
+        }))
+    }
+    pub fn from_surface(
+        owner: &Device,
+        raw: Arc<core::resource::Texture>,
+    ) -> Result<Arc<Self>, String> {
+        let view = raw.create_view(&Default::default());
+        owner.check().map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self {
+            raw,
+            sampled: view.clone(),
+            levels: smallvec::smallvec![view],
+            filter: TextureFilter::Nearest,
         }))
     }
     pub fn size(&self) -> wgt::Extent3d {
