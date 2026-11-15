@@ -2218,8 +2218,9 @@ void WebRenderBridgeParent::MaybeCaptureScreenPixels() {
 #endif
 
 mozilla::ipc::IPCResult WebRenderBridgeParent::RecvGetSnapshot(
-    NotNull<PTextureParent*> aTexture, bool* aNeedsYFlip) {
+    NotNull<PTextureParent*> aTexture, bool* aNeedsYFlip, bool* aSuccess) {
   *aNeedsYFlip = false;
+  *aSuccess = false;
 
   // Snapshots are only taken through the root WRBP, which owns the widget.
   if (!IsRootWebRenderBridgeParent()) {
@@ -2296,9 +2297,9 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvGetSnapshot(
 
   FlushSceneBuilds();
   FlushFrameGeneration(wr::RenderReasons::SNAPSHOT);
-  mLateInit->mApi->Readback(start, size, bufferTexture->GetFormat(),
-                            Range<uint8_t>(buffer, buffer_size.value()),
-                            aNeedsYFlip);
+  *aSuccess = mLateInit->mApi->Readback(
+      start, size, bufferTexture->GetFormat(),
+      Range<uint8_t>(buffer, buffer_size.value()), aNeedsYFlip);
 
   return IPC_OK();
 }
