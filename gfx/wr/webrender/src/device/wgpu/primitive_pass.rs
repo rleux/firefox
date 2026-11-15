@@ -77,6 +77,9 @@ impl PrimitivePipelines {
 
 impl RenderDevice {
     pub(super) fn primitive_pass(&mut self, inputs: PrimitivePass<'_>) -> Result<()> {
+        if self.skipped_pass {
+            return Ok(());
+        }
         let pass = self.pass.as_mut().ok_or("No Vulkan primitive pass")?;
         let format = pass.color.format();
         let depth = pass.depth.is_some();
