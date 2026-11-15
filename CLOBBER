@@ -23,3 +23,4 @@
 # don't change CLOBBER for WebIDL changes any more.
 
 Modified build files in third_party/libwebrtc - Bug 2095210 - Vendor libwebrtc from 6b2eda8351
+Rebuild vendored wgpu-core and its Rust dependents after fixing the embedded timestamp normalization shader.
