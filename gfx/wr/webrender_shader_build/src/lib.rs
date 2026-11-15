@@ -423,6 +423,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "gecko-core-shader-tests"))]
+mod timestamp_normalization_tests;
+
 fn indexed_tile_shader(res: &Path, out: &Path, compiler: Compiler) -> io::Result<String> {
     let stages = ["vert", "frag"].map(|suffix| res.join(format!("indexed_tile.{suffix}")));
     let binaries = ["vert", "frag"].map(|suffix| out.join(format!("indexed_tile.{suffix}.spv")));
