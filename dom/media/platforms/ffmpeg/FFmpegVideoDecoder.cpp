@@ -37,6 +37,7 @@
 #include "mozilla/Components.h"
 #include "mozilla/ToString.h"
 #include "mozilla/gfx/gfxVars.h"
+#include "mozilla/webrender/VulkanCompositorSupport.h"
 #include "mozilla/layers/KnowsCompositor.h"
 #include "nsIGfxInfo.h"
 #include "nsPrintfCString.h"
@@ -1093,10 +1094,9 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::ProcessInitHWDecoder() {
                  RESULT_DETAIL("no hardware decoder available"));
 
 #  ifdef MOZ_WIDGET_GTK
-  if (gfx::gfxVars::UseWebRenderVulkan() &&
-      !gfx::gfxVars::UseSoftwareWebRender()) {
+  if (wr::IsVulkanCompositorRequested()) {
     FFMPEG_LOG("Vulkan native video transport unavailable, using CPU frames");
-    return;
+    return rv;
   }
 #  endif
 
