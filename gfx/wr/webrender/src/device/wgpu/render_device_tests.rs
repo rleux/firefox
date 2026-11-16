@@ -1483,3 +1483,45 @@ fn equal_size_blit_falls_back_when_target_has_no_copy_usage() {
     GpuBackend::deinit(&mut native);
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
+
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn pooled_texture_uploads_preserve_copy_order_and_reuse() {
+    let owner = Arc::new(device());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut native = RenderDevice::new(owner.clone()).unwrap();
+    let source = Image::new(&owner, 2, 2, wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, true).unwrap();
+    let target = Image::new(&owner, 2, 2, wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, true).unwrap();
+    let rect = DeviceIntRect::from_size(DeviceIntSize::new(2, 2));
+    let mut previous = None;
+    let mut previous_ready = None;
+    for _ in 0..3 {
+        let encoder = native.commands().unwrap();
+        owner.upload_texture_pooled(&encoder, &source.raw, 0, rect,
+            &[255, 0, 0, 255].repeat(4), None, 0, None, Some(&mut native.texture_uploads)).unwrap();
+        native.blit_level(source.clone(), 0, target.clone(), 0, rect, rect, TextureFilter::Nearest).unwrap();
+        owner.upload_texture_pooled(&encoder, &source.raw, 0, rect,
+            &[0, 255, 0, 255].repeat(4), None, 0, None, Some(&mut native.texture_uploads)).unwrap();
+        assert_eq!(native.texture_uploads.arena.pages.len(), 1);
+        let page = native.texture_uploads.arena.pages[0].buffer.clone();
+        if let Some(previous) = &previous { assert!(Arc::ptr_eq(previous, &page)); }
+        previous = Some(page);
+        let ready = native.texture_uploads.arena.pages[0].ready.as_ref().unwrap().clone();
+        if let Some(previous) = &previous_ready { assert!(Arc::ptr_eq(previous, &ready)); }
+        previous_ready = Some(ready);
+        let old = owner.encode_readback(&encoder, &target.raw, 0, rect, None).unwrap();
+        let new = owner.encode_readback(&encoder, &source.raw, 0, rect, None).unwrap();
+        let index = native.submit().unwrap();
+        assert_eq!(old.map(&owner, index).unwrap().wait(&owner).unwrap(), [255, 0, 0, 255].repeat(4));
+        assert_eq!(new.map(&owner, index).unwrap().wait(&owner).unwrap(), [0, 255, 0, 255].repeat(4));
+        assert_eq!(native.texture_uploads.pool.retained_bytes, 256 * 1024);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while native.texture_uploads.pool.reusable[0].ready.as_ref().unwrap().load(Ordering::Acquire) == 0 {
+            owner.poll().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+        }
+    }
+    GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
