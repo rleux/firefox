@@ -148,3 +148,43 @@ fn uncertain_native_completion_abandons_instead_of_releasing() {
     assert_eq!(receipt.status(true, Err(())), ReturnStatus::Abandoned);
     assert_eq!(receipt.status(true, Ok(9)), ReturnStatus::Abandoned);
 }
+
+#[test]
+fn cached_publication_needs_wrapped_release_and_completed_return() {
+    let mut a = wrapped();
+    assert!(!a.released_wrapped());
+    a.release(2).unwrap();
+    assert!(!a.released_wrapped());
+    a.submitted(2, 5).unwrap();
+    assert!(a.released_wrapped());
+    let mut r = NativeReturn::recording(ReturnKind::Foreign, 7).unwrap();
+    r.submitted().unwrap();
+    assert_eq!(r.status(true, Ok(6)), ReturnStatus::Pending);
+    assert!(!r.complete());
+    assert_eq!(r.status(true, Ok(7)), ReturnStatus::Complete);
+    assert!(r.complete());
+    assert_eq!(a.prepare(3), Ok(Prepare::RecordAcquire));
+    assert!(!a.released_wrapped());
+    a.abandon();
+    assert!(!a.released_wrapped());
+}
+
+#[test]
+fn batch_retirement_only_completes_submitted_foreign_returns() {
+    let mut r = NativeReturn::recording(ReturnKind::Foreign, 7).unwrap();
+    r.retire_foreign();
+    assert!(!r.complete());
+    r.submitted().unwrap();
+    r.retire_foreign();
+    assert!(r.complete());
+    assert_eq!(r.status(false, Err(())), ReturnStatus::Complete);
+    let mut failed = NativeReturn::recording(ReturnKind::Foreign, 8).unwrap();
+    failed.submitted().unwrap();
+    failed.abandon();
+    failed.retire_foreign();
+    assert_eq!(failed.status(true, Ok(8)), ReturnStatus::Abandoned);
+    let mut vk = NativeReturn::recording(ReturnKind::Vulkan, 9).unwrap();
+    vk.submitted().unwrap();
+    vk.retire_foreign();
+    assert_eq!(vk.status(true, Ok(9)), ReturnStatus::Submitted(9));
+}

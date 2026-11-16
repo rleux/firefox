@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use super::{core, hal, wgt, Device, DmaBufImage, SharedTimeline};
+use super::{core, hal, wgt, Device, DmaBufImage, SharedTimeline, SyncFileWait};
 use super::images::Image;
 use super::native_access::{NativeAccess, NativeReturn, Prepare, ReturnKind, ReturnStatus};
 use super::native_submit::{NativeSignal, NativeWait};
@@ -12,12 +12,14 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, VecDeque},
     convert::TryFrom,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     rc::{Rc, Weak},
     sync::Arc,
 };
 
 pub struct NativeImage {
     allocation: Arc<DmaBufImage>,
+    family: u32,
     access: RefCell<NativeAccess>,
     raw: OnceCell<Arc<core::resource::Texture>>,
     normal: OnceCell<Arc<Image>>,
@@ -39,6 +41,7 @@ struct ReturnRecord {
     owner: Arc<Device>,
     timeline: Rc<SharedTimeline>,
     state: RefCell<NativeReturn>,
+    core_done: OnceCell<Arc<std::sync::atomic::AtomicBool>>,
     value: u64,
 }
 
@@ -49,8 +52,27 @@ impl PendingExternalRelease {
         self.0.value
     }
     pub fn status(&self) -> ExternalReleaseStatus {
+        if self.0.state.borrow().complete() {
+            return ExternalReleaseStatus::Complete;
+        }
         let healthy = self.0.owner.poll().is_ok();
-        let value = self.0.timeline.current_value().map_err(|_| ());
+        let value = self
+            .0
+            .timeline
+            .current_value()
+            .map(|value| {
+                if self
+                    .0
+                    .core_done
+                    .get()
+                    .is_some_and(|done| done.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    value
+                } else {
+                    0
+                }
+            })
+            .map_err(|_| ());
         match self.0.state.borrow_mut().status(healthy, value) {
             ReturnStatus::Pending => ExternalReleaseStatus::Pending,
             ReturnStatus::Submitted(value) => ExternalReleaseStatus::Submitted(value),
@@ -61,6 +83,13 @@ impl PendingExternalRelease {
 }
 
 impl NativeImage {
+    #[cfg(test)]
+    pub(crate) fn test_native_identities(&self) -> (usize, Option<usize>) {
+        (
+            Arc::as_ptr(&self.allocation) as usize,
+            self.raw.get().map(|raw| Arc::as_ptr(raw) as usize),
+        )
+    }
     #[cfg(test)]
     pub(crate) fn test_is_wrapped(&self) -> bool {
         self.raw.get().is_some()
@@ -176,6 +205,7 @@ struct InFlight {
     core_done: Arc<std::sync::atomic::AtomicBool>,
     operations: Vec<Operation>,
     _waits: Vec<(Rc<SharedTimeline>, u64)>,
+    _binary_waits: Vec<Arc<SyncFileWait>>,
     _signals: Vec<(Rc<SharedTimeline>, u64)>,
     _retirement: Rc<SharedTimeline>,
 }
@@ -184,14 +214,44 @@ struct View {
     opaque: bool,
 }
 
+struct ForeignImport {
+    fd: OwnedFd,
+    image: Rc<NativeImage>,
+    bytes: u64,
+    frame: u64,
+}
+
+fn same_file(fd: BorrowedFd<'_>, retained: &OwnedFd) -> bool {
+    // Linux F_DUPFD_QUERY compares open file descriptions. Unsupported means a miss.
+    const F_DUPFD_QUERY: libc::c_int = 1027;
+    unsafe { libc::fcntl(fd.as_raw_fd(), F_DUPFD_QUERY, retained.as_raw_fd()) == 1 }
+}
+
+#[test]
+fn foreign_file_identity_rejects_independent_opens() {
+    use std::os::fd::AsFd;
+    let a = std::fs::File::open("/dev/null").unwrap();
+    let b = std::fs::File::open("/dev/null").unwrap();
+    let retained = a.as_fd().try_clone_to_owned().unwrap();
+    assert!(!same_file(b.as_fd(), &retained));
+    if same_file(a.as_fd(), &retained) {
+        let duplicate = a.try_clone().unwrap();
+        drop(a);
+        assert!(same_file(duplicate.as_fd(), &retained));
+    }
+}
+
 pub struct ExternalTextureRegistry {
+    foreign_imports: RefCell<VecDeque<ForeignImport>>,
+    import_frame: Cell<u64>,
     owner: Arc<Device>,
     views: RefCell<HashMap<u32, View>>,
     next_id: Cell<u32>,
     batch: Cell<u64>,
     operations: RefCell<Vec<Operation>>,
-    commands: RefCell<Vec<Arc<core::command::CommandBuffer>>>,
+    ownership: RefCell<Option<Arc<core::command::CommandEncoder>>>,
     waits: RefCell<Vec<(Rc<SharedTimeline>, u64)>>,
+    binary_waits: RefCell<Vec<Arc<SyncFileWait>>>,
     signals: RefCell<Vec<(Rc<SharedTimeline>, u64)>>,
     retirement: Rc<SharedTimeline>,
     next_point: Cell<u64>,
@@ -282,11 +342,14 @@ impl ExternalTextureRegistry {
         let context = Rc::new(Self {
             owner: owner.clone(),
             views: RefCell::new(HashMap::new()),
+            foreign_imports: RefCell::new(VecDeque::new()),
+            import_frame: Cell::new(0),
             next_id: Cell::new(0),
             batch: Cell::new(1),
             operations: RefCell::new(Vec::new()),
-            commands: RefCell::new(Vec::new()),
+            ownership: RefCell::new(None),
             waits: RefCell::new(Vec::new()),
+            binary_waits: RefCell::new(Vec::new()),
             signals: RefCell::new(Vec::new()),
             retirement: SharedTimeline::new(owner)?,
             next_point: Cell::new(0),
@@ -307,11 +370,10 @@ impl ExternalTextureRegistry {
     #[cfg(test)]
     pub(crate) fn test_native_signals_complete(&self) -> bool {
         self.in_flight.borrow().iter().all(|batch| {
-            batch._signals.iter().all(|(timeline, value)| {
-                timeline
-                    .current_value()
-                    .is_ok_and(|current| current >= *value)
-            })
+            batch._retirement.current_value().is_ok_and(|current| current >= batch.point)
+                && batch._signals.iter().all(|(timeline, value)| {
+                    timeline.current_value().is_ok_and(|current| current >= *value)
+                })
         })
     }
     pub fn device(&self) -> &Arc<Device> {
@@ -331,16 +393,89 @@ impl ExternalTextureRegistry {
     }
     pub(super) fn begin_frame(&self) {
         self.frame_active.set(true);
+        let frame = self.import_frame.get().wrapping_add(1);
+        self.import_frame.set(frame);
+        let mut cache = self.foreign_imports.borrow_mut();
+        while cache.front().is_some_and(|entry| frame.wrapping_sub(entry.frame) > 60) {
+            cache.pop_front();
+        }
     }
     pub(super) fn end_frame(&self) {
         self.frame_active.set(false);
     }
     pub fn import(&self, allocation: Arc<DmaBufImage>) -> Result<Rc<NativeImage>, String> {
+        self.import_with_family(allocation, vk::QUEUE_FAMILY_EXTERNAL)
+    }
+    pub fn import_foreign(&self, allocation: Arc<DmaBufImage>) -> Result<Rc<NativeImage>, String> {
+        self.import_with_family(allocation, vk::QUEUE_FAMILY_FOREIGN_EXT)
+    }
+    /// The caller holds the producer's publication lock for the current generation.
+    /// The same initialization and synchronization requirements as import_foreign_rgb apply.
+    pub unsafe fn import_foreign_publication(
+        &self,
+        fd: BorrowedFd<'_>,
+        node: BorrowedFd<'_>,
+        layout: super::ForeignRgbLayout,
+    ) -> Result<Rc<NativeImage>, String> {
+        // Several animated canvases can rotate through their buffers together.
+        // Keep room for three five-buffer streams without retaining larger images.
+        const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+        const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_IMPORTS: usize = 16;
+        self.owner.check_foreign_node(node)?;
+        let d = layout.descriptor;
+        let frame = self.import_frame.get();
+        let mut cache = self.foreign_imports.borrow_mut();
+        let found = cache.iter().position(|entry| {
+            let old = entry.image.descriptor();
+            old.size == d.size && old.format == d.format && old.modifier == d.modifier
+                && old.offset == d.offset && old.row_pitch == d.row_pitch
+                && Rc::strong_count(&entry.image) == 1
+                && entry.image.access.borrow().released_wrapped()
+                && entry.image.receipt.borrow().as_ref()
+                    .is_some_and(|r| r.0.state.borrow().complete())
+                && same_file(fd, &entry.fd)
+        });
+        if let Some(i) = found {
+            let mut entry = cache.remove(i).unwrap();
+            entry.frame = frame;
+            // Keep the monotonic release timeline, but never return an old publication's receipt.
+            entry.image.receipt.take();
+            let image = entry.image.clone();
+            cache.push_back(entry);
+            return Ok(image);
+        }
+        let allocation = unsafe { self.owner.import_dma_buf_impl(fd, d, false) }?;
+        let image = self.import_foreign(allocation)?;
+        if let Ok(owned) = fd.try_clone_to_owned() {
+            let file = std::fs::File::from(owned);
+            if let Ok(meta) = file.metadata() {
+                let bytes = meta.len();
+                if bytes != 0 && bytes <= MAX_IMAGE_BYTES {
+                    let mut size = cache.iter().map(|e| e.bytes).sum::<u64>();
+                    while cache.len() >= MAX_IMPORTS || size + bytes > MAX_CACHE_BYTES {
+                        size -= cache.pop_front().unwrap().bytes;
+                    }
+                    cache.push_back(ForeignImport {
+                        fd: file.into(), image: image.clone(), bytes, frame,
+                    });
+                }
+            }
+        }
+        Ok(image)
+    }
+
+    fn import_with_family(
+        &self,
+        allocation: Arc<DmaBufImage>,
+        family: u32,
+    ) -> Result<Rc<NativeImage>, String> {
         if !Arc::ptr_eq(&self.owner, &allocation.owner) {
             return Err("Native allocation belongs to another device".into());
         }
         Ok(Rc::new(NativeImage {
             allocation,
+            family,
             access: RefCell::new(unsafe { NativeAccess::initialized_publication() }),
             raw: OnceCell::new(),
             normal: OnceCell::new(),
@@ -416,6 +551,9 @@ impl ExternalTextureRegistry {
             return Err("Native renderer is retired".into());
         }
         self.poll()?;
+        if image.family != vk::QUEUE_FAMILY_EXTERNAL {
+            return Err("Expected Vulkan EXTERNAL image".into());
+        }
         if !Arc::ptr_eq(&self.owner, &ready.owner) {
             return Err("Native ready timeline must belong to this device".into());
         }
@@ -424,6 +562,28 @@ impl ExternalTextureRegistry {
         // is still staged below once the ready value is observed.
         if ready.current_value()? < value {
             return Ok(false);
+        }
+        let action = self.prepare_image(image)?;
+        match action {
+            Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
+                let initial = action == Prepare::RecordFirstAcquire;
+                self.barrier(image, true)?;
+                self.waits.borrow_mut().push((ready.clone(), value));
+                self.operations.borrow_mut().push(Operation {
+                    image: image.clone(),
+                    initial,
+                    release: None,
+                });
+                Ok(!initial)
+            }
+            Prepare::Pending => Ok(false),
+            Prepare::Ready => Ok(true),
+            Prepare::WrapInitialized => unreachable!(),
+        }
+    }
+    fn prepare_image(&self, image: &Rc<NativeImage>) -> Result<Prepare, String> {
+        if !Arc::ptr_eq(&self.owner, &image.allocation.owner) {
+            return Err("Native image belongs to another device".into());
         }
         let mut action = image
             .access
@@ -438,18 +598,44 @@ impl ExternalTextureRegistry {
                 .prepare(self.batch.get())
                 .map_err(str::to_owned)?;
         }
+        Ok(action)
+    }
+    /// Ready must be a genuine fence covering fully initialized immutable producer pixels.
+    pub unsafe fn acquire_foreign(
+        &self,
+        image: &Rc<NativeImage>,
+        ready: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<bool, String> {
+        if !self.attached.get() {
+            return Err("Native renderer is retired".into());
+        }
+        if image.access.borrow().awaiting_first_acquire() {
+            self.poll()?;
+        }
+        if image.family != vk::QUEUE_FAMILY_FOREIGN_EXT {
+            return Err("Expected GL FOREIGN image".into());
+        }
+        if !SyncFileWait::ready(ready)? {
+            return Ok(false);
+        }
+        let action = self.prepare_image(image)?;
         match action {
             Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
-                let initial = action == Prepare::RecordFirstAcquire;
-                let commands = self.barrier(image, true)?;
-                self.commands.borrow_mut().push(commands);
-                self.waits.borrow_mut().push((ready.clone(), value));
-                self.operations.borrow_mut().push(Operation {
-                    image: image.clone(),
-                    initial,
-                    release: None,
-                });
-                Ok(!initial)
+                let result = (|| {
+                    let wait = unsafe { SyncFileWait::import_ready(&self.owner, ready) }?;
+                    self.barrier(image, true)?;
+                    self.binary_waits.borrow_mut().push(wait);
+                    self.operations.borrow_mut().push(Operation {
+                        image: image.clone(),
+                        initial: action == Prepare::RecordFirstAcquire,
+                        release: None,
+                    });
+                    Ok(action != Prepare::RecordFirstAcquire)
+                })();
+                if result.is_err() {
+                    image.access.borrow_mut().abandon();
+                }
+                result
             }
             Prepare::Pending => Ok(false),
             Prepare::Ready => Ok(true),
@@ -472,12 +658,20 @@ impl ExternalTextureRegistry {
             owner: self.owner.clone(),
             timeline: image.released.clone(),
             state: RefCell::new(
-                NativeReturn::recording(ReturnKind::Vulkan, value).map_err(str::to_owned)?,
+                NativeReturn::recording(
+                    if image.family == vk::QUEUE_FAMILY_FOREIGN_EXT {
+                        ReturnKind::Foreign
+                    } else {
+                        ReturnKind::Vulkan
+                    },
+                    value,
+                )
+                .map_err(str::to_owned)?,
             ),
             value,
+            core_done: OnceCell::new(),
         }));
-        let commands = self.barrier(image, false)?;
-        self.commands.borrow_mut().push(commands);
+        self.barrier(image, false)?;
         self.signals
             .borrow_mut()
             .push((image.released.clone(), value));
@@ -490,15 +684,14 @@ impl ExternalTextureRegistry {
         *image.receipt.borrow_mut() = Some(receipt.clone());
         Ok(receipt)
     }
-    fn barrier(
-        &self,
-        image: &Rc<NativeImage>,
-        acquire: bool,
-    ) -> Result<Arc<core::command::CommandBuffer>, String> {
-        let encoder = self
-            .owner
-            .create_command_encoder("WR native ownership")
-            .map_err(|e| e.to_string())?;
+    fn barrier(&self, image: &Rc<NativeImage>, acquire: bool) -> Result<(), String> {
+        // Consecutive transfers share one encoder until WR orders them against a draw or copy.
+        let mut ownership = self.ownership.borrow_mut();
+        if ownership.is_none() {
+            *ownership = Some(self.owner.create_command_encoder("WR native ownership")
+                .map_err(|e| e.to_string())?);
+        }
+        let encoder = ownership.as_ref().unwrap();
         let hal = self.owner.raw_device();
         let raw = hal.raw_device();
         let family = hal.queue_family_index();
@@ -510,7 +703,7 @@ impl ExternalTextureRegistry {
         let general = vk::ImageLayout::GENERAL;
         let sampled = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let ignored = vk::QUEUE_FAMILY_IGNORED;
-        let external = vk::QUEUE_FAMILY_EXTERNAL;
+        let external = image.family;
         let read = vk::AccessFlags::SHADER_READ;
         let empty = vk::AccessFlags::empty();
         let barriers = if acquire {
@@ -548,10 +741,10 @@ impl ExternalTextureRegistry {
                 }
             });
         }
-        Ok(encoder.finish(&wgt::CommandBufferDescriptor::default()))
+        Ok(())
     }
-    pub(super) fn take_commands(&self) -> Vec<Arc<core::command::CommandBuffer>> {
-        std::mem::take(&mut *self.commands.borrow_mut())
+    pub(super) fn take_commands(&self) -> Option<Arc<core::command::CommandBuffer>> {
+        self.ownership.take().map(|encoder| encoder.finish(&Default::default()))
     }
     pub(super) fn submit(
         &self,
@@ -588,7 +781,8 @@ impl ExternalTextureRegistry {
         }
         let operations = std::mem::take(&mut *self.operations.borrow_mut());
         let waits = std::mem::take(&mut *self.waits.borrow_mut());
-        let mut signals = std::mem::take(&mut *self.signals.borrow_mut());
+        let binary_waits = std::mem::take(&mut *self.binary_waits.borrow_mut());
+        let signals = std::mem::take(&mut *self.signals.borrow_mut());
         let outcome = unsafe {
             self.owner.submit_native(
                 commands,
@@ -598,6 +792,10 @@ impl ExternalTextureRegistry {
                         semaphore: timeline.semaphore,
                         value: Some(*value),
                     })
+                    .chain(binary_waits.iter().map(|wait| NativeWait {
+                        semaphore: wait.semaphore,
+                        value: None,
+                    }))
                     .collect::<Vec<_>>(),
                 &signals
                     .iter()
@@ -614,6 +812,7 @@ impl ExternalTextureRegistry {
         };
         self.batch.set(next_batch);
         self.next_point.set(point);
+        let core_done = outcome.core_done.clone();
         let submitted_index = outcome.result.as_ref().ok().copied();
         let mut result = outcome.result.map_err(|error| error.to_string());
         let mut unique = HashMap::new();
@@ -640,6 +839,7 @@ impl ExternalTextureRegistry {
                             .borrow_mut()
                             .submitted()
                             .map_err(str::to_owned)?;
+                        let _ = receipt.core_done.set(core_done.clone());
                     }
                 }
                 Ok(())
@@ -660,13 +860,13 @@ impl ExternalTextureRegistry {
         }
         // No fallible operation after the native submit can bypass native retention.
         if outcome.may_be_in_flight {
-            signals.push((self.retirement.clone(), point));
             self.in_flight.borrow_mut().push_back(InFlight {
                 point,
                 submission: submitted_index.unwrap_or(0),
                 core_done: outcome.core_done,
                 operations,
                 _waits: waits,
+                _binary_waits: binary_waits,
                 _signals: signals,
                 _retirement: self.retirement.clone(),
             });
@@ -724,6 +924,9 @@ impl ExternalTextureRegistry {
             let batch = in_flight.pop_front().unwrap();
             if polled.is_ok() {
                 for operation in batch.operations {
+                    if let Some(record) = operation.release.as_ref().and_then(Weak::upgrade) {
+                        record.state.borrow_mut().retire_foreign();
+                    }
                     if operation.initial
                         && batch.submission != 0
                         && operation
@@ -783,9 +986,12 @@ impl ExternalTextureRegistry {
                 state: wgt::TextureUses::RESOURCE,
             }),
         );
-        let mut commands = self.take_commands();
-        commands.push(encoder.finish(&wgt::CommandBufferDescriptor::default()));
-        let index = self.submit(&commands)?;
+        let ownership = self.take_commands();
+        let copy = encoder.finish(&Default::default());
+        let index = match ownership {
+            Some(barriers) => self.submit(&[barriers, copy])?,
+            None => self.submit(&[copy])?,
+        };
         readback
             .map(&self.owner, index)
             .map_err(|e| e.to_string())?
@@ -795,11 +1001,12 @@ impl ExternalTextureRegistry {
     pub fn flush_idle(&self) -> Result<(), String> {
         if !self.frame_active.get() && !self.operations.borrow().is_empty() {
             let commands = self.take_commands();
-            self.submit(&commands)?;
+            self.submit(commands.as_slice())?;
         }
         Ok(())
     }
     pub(super) fn abort(&self) {
+        self.foreign_imports.borrow_mut().clear();
         for view in self.views.borrow().values() {
             view.image.access.borrow_mut().abandon();
         }
@@ -807,11 +1014,13 @@ impl ExternalTextureRegistry {
             operation.image.access.borrow_mut().abandon();
         }
         self.operations.borrow_mut().clear();
-        self.commands.borrow_mut().clear();
+        self.ownership.take();
         self.waits.borrow_mut().clear();
+        self.binary_waits.borrow_mut().clear();
         self.signals.borrow_mut().clear();
     }
     pub(super) fn close(&self) {
+        self.foreign_imports.borrow_mut().clear();
         self.attached.set(false);
         if self.views.borrow().is_empty() && !self.pending_work() {
             return;
