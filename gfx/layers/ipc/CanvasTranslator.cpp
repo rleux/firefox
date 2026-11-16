@@ -554,11 +554,11 @@ void CanvasTranslator::TryExportSharedSurfaceDescriptor(
 
   aSurface.mSharedSurface =
       mSharedContext->ExportSharedSurface(mWebglTextureType, aSurface.mData);
-  if (!aSurface.mSharedSurface || !aSurface.mSharedSurface->IsValid()) {
+  if (!aSurface.mSharedSurface || !aSurface.mSharedSurface->IsValid() ||
+      !aSurface.mSharedSurface->BeginRead()) {
     return;
   }
 
-  aSurface.mSharedSurface->BeginRead();
   aOutSharedSurfaceDesc = aSurface.mSharedSurface->ToSurfaceDescriptor();
   aSurface.mSharedSurface->EndRead();
 }
@@ -2006,8 +2006,8 @@ already_AddRefed<gfx::SourceSurface> CanvasTranslator::ImportSharedSnapshot(
       aSnapshot.mDescriptor->get_SurfaceDescriptorD3D10().hasKeyedMutex();
 
   RefPtr<gfx::SourceSurface> resolved;
-  if (!importLocks) {
-    aSnapshot.mSharedSurface->BeginRead();
+  if (!importLocks && !aSnapshot.mSharedSurface->BeginRead()) {
+    return nullptr;
   }
   if (aSnapshot.mDescriptor) {
     if (aDT) {
