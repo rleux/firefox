@@ -295,7 +295,10 @@ impl BindingCache {
     }
 
     fn forget_view(&mut self, view: &Arc<core::resource::TextureView>) {
-        let view = Arc::as_ptr(view) as usize;
+        self.forget_view_key(Arc::as_ptr(view) as usize);
+    }
+
+    fn forget_view_key(&mut self, view: usize) {
         self.entries.retain(|(_, _, textures), _| !textures.iter().any(|(v, _)| *v == view));
     }
 }
@@ -598,6 +601,11 @@ impl RenderDevice {
         }
         #[cfg(not(target_os = "linux"))]
         self.owner.poll().map_err(|e| e.to_string())?;
+        #[cfg(all(target_os = "linux", feature = "shared-webgpu"))]
+        if let Some(native) = &self.external_images {
+            let bindings = &mut self.bindings;
+            native.drain_retired_shared_views(|view| bindings.forget_view_key(view));
+        }
         while self
             .in_flight
             .front()
