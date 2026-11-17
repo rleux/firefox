@@ -9,3 +9,7 @@ publish = false
 wgpu-core = { git = "https://github.com/gfx-rs/wgpu", rev = "bce463b5194ae1b28e05c1b7afc90af586df9210", default-features = false, features = ["std", "vulkan", "wgsl"] }
 wgpu-hal = { git = "https://github.com/gfx-rs/wgpu", rev = "bce463b5194ae1b28e05c1b7afc90af586df9210", default-features = false, features = ["vulkan"] }
 wgpu-types = { git = "https://github.com/gfx-rs/wgpu", rev = "bce463b5194ae1b28e05c1b7afc90af586df9210", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+wgpu-core = { git = "https://github.com/gfx-rs/wgpu", rev = "bce463b5194ae1b28e05c1b7afc90af586df9210", default-features = false, features = ["counters"] }
+log = "0.4"
