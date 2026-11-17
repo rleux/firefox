@@ -377,8 +377,21 @@ pub extern "C" fn wgpu_server_new(owner: WebGPUParentPtr, share_requested: bool)
             noop: wgt::NoopBackendOptions::default(),
         },
         memory_budget_thresholds: wgt::MemoryBudgetThresholds {
-            for_resource_creation: Some(95),
-            for_device_loss: Some(99),
+            for_resource_creation: if cfg!(target_os = "linux")
+                && backends.contains(wgt::Backends::VULKAN)
+            {
+                None
+            } else {
+                Some(95)
+            },
+            // Linux Vulkan budget queries read system memory statistics on every poll.
+            for_device_loss: if cfg!(target_os = "linux")
+                && backends.contains(wgt::Backends::VULKAN)
+            {
+                None
+            } else {
+                Some(99)
+            },
         },
         display: None,
     };
