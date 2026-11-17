@@ -9495,6 +9495,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wgpu-native-canvas-tests"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "hashbrown 0.17.1",
+ "log",
+ "webrender",
+ "wgpu-core",
+ "wgpu-core-remote",
+ "wgpu-core-remote-types",
+ "wgpu-hal",
+ "wgpu-types",
+ "wgpu_shared",
+]
+
+[[package]]
 name = "wgpu-sync"
 version = "30.0.0"
 source = "git+https://github.com/gfx-rs/wgpu?rev=bce463b5194ae1b28e05c1b7afc90af586df9210#bce463b5194ae1b28e05c1b7afc90af586df9210"
