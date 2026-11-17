@@ -177,7 +177,7 @@ RenderCompositorVulkan::RenderCompositorVulkan(
 
 RenderCompositorVulkan::~RenderCompositorVulkan() {
   MOZ_ASSERT(!mRenderer);
-  mCompletionTimer.Stop();
+  CancelCompletionPoll();
 }
 
 void RenderCompositorVulkan::UpdateWindowVisibility() {
@@ -213,7 +213,7 @@ void RenderCompositorVulkan::SetRenderer(Renderer* aRenderer,
                                          WindowId aWindowId) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   MOZ_ASSERT(!mRenderer || !aRenderer);
-  mCompletionTimer.Stop();
+  CancelCompletionPoll();
   mRenderer = aRenderer;
   mWindowId = aWindowId;
   mImageCapabilities.reset();
@@ -269,15 +269,24 @@ bool RenderCompositorVulkan::ReadbackNativeImage(RenderTextureHost* aHost,
 
 WrExternalImage RenderCompositorVulkan::LockExternalImage(
     RenderTextureHost* aHost, uint8_t aChannel) {
+  // RenderDevice::begin_frame has polled the registry. Release old hosts
+  // before importing new publications so their wrappers can be reused.
+  if (!mReadingNativeSnapshot && mExternalImages) {
+    RenderThread::Get()->NativeImages().ConsumeCompleted();
+  }
   auto image = aHost->LockVulkan(aChannel, mExternalImages.get());
+  if (image.image_type == WrExternalImageType::Pending) {
+    RenderThread::Get()->NativeImages().RetrySoon();
+  }
   if (!mReadingNativeSnapshot &&
       image.image_type == WrExternalImageType::NativeTexture &&
       aHost->VulkanPublicationId()) {
     static LazyLogModule logger("WebGPU");
-    MOZ_LOG(
-        logger, LogLevel::Info,
-        ("WebGPU compositor native acquired publication=%" PRIu64 " channel=%u",
-         aHost->VulkanPublicationId(), unsigned(aChannel)));
+    MOZ_LOG(logger, LogLevel::Info,
+            ("WebGPU compositor native acquired publication=%" PRIu64
+             " owner=%" PRIu64 " channel=%u",
+             aHost->VulkanPublicationId(), aHost->VulkanOwnerId(),
+             unsigned(aChannel)));
   }
   return image;
 }
@@ -288,7 +297,8 @@ void RenderCompositorVulkan::UnlockExternalImage(RenderTextureHost* aHost) {
         [host = RefPtr<RenderTextureHost>(aHost)](
             uint64_t value, WrVulkanReleaseStatus status) {
           host->NotifyVulkanRelease(value, status);
-        });
+        },
+        !mReadingNativeSnapshot && aHost->AsRenderLinuxTextureHost());
   }
 }
 void RenderCompositorVulkan::AfterRender(bool) {
@@ -358,39 +368,63 @@ RenderedFrameId RenderCompositorVulkan::UpdateFrameId() {
   return frame;
 }
 
-void RenderCompositorVulkan::ScheduleCompletionPoll() {
-  if (!mFrames.HasPendingFrames()) {
-    mCompletionTimer.Stop();
-  } else if (!mCompletionTimer.IsRunning()) {
-    // Frame preparation polls too; this timer retires the last frame while idle.
-    mCompletionTimer.Start(base::TimeDelta::FromMilliseconds(16), this,
-                           &RenderCompositorVulkan::PollPendingFrames);
+void RenderCompositorVulkan::CancelCompletionPoll() {
+  if (isInList()) {
+    remove();
   }
+  mCompletionTimer.Stop();
 }
 
-bool RenderCompositorVulkan::PollCompletions() {
+void RenderCompositorVulkan::ScheduleCompletionPoll(bool aAfterNativePoll) {
+  if (!mFrames.HasPendingFrames()) {
+    CancelCompletionPoll();
+    return;
+  }
+  if (isInList() || mCompletionTimer.IsRunning()) {
+    return;
+  }
+  if (!aAfterNativePoll && mExternalImages &&
+      RenderThread::Get()->NativeImages().TrySharePoll(this)) {
+    return;
+  }
+
+  // Allow a short retry after an incomplete native retirement poll.
+  // Frames without shared retirement keep their own 16 ms deadline.
+  constexpr uint32_t kFrameDelayMs = 16;
+  const auto delay = aAfterNativePoll
+                         ? kFrameDelayMs - VulkanImageRetirement::kReleaseDelayMs
+                         : kFrameDelayMs;
+  mCompletionTimer.Start(base::TimeDelta::FromMilliseconds(delay), this,
+                         &RenderCompositorVulkan::PollPendingFrames);
+}
+
+bool RenderCompositorVulkan::PollCompletions(bool aPollDevice) {
   if (!mRenderer || mFailed) {
     return false;
   }
   GpuSubmissionStatus status{};
-  if (wr_renderer_gpu_submission_status(mRenderer, &status, true) !=
+  if (wr_renderer_gpu_submission_status(mRenderer, &status, aPollDevice) !=
           WrGpuSubmissionResult::Available ||
       !mFrames.Poll(status)) {
     Fail();
     return false;
   }
   if (!mFrames.HasPendingFrames()) {
-    mCompletionTimer.Stop();
+    CancelCompletionPoll();
   }
   return true;
 }
 
-void RenderCompositorVulkan::PollPendingFrames() {
+void RenderCompositorVulkan::PollPendingFrames() { CheckPendingFrames(true); }
+
+void RenderCompositorVulkan::CheckPendingFrames(bool aPollDevice) {
   auto previous = mFrames.CompletedFrame();
-  if (!PollCompletions()) {
+  if (!PollCompletions(aPollDevice)) {
     return;
   }
-  ScheduleCompletionPoll();
+  if (mFrames.HasPendingFrames()) {
+    ScheduleCompletionPoll(/* aAfterNativePoll */ !aPollDevice);
+  }
   if (previous != mFrames.CompletedFrame()) {
     auto* thread = RenderThread::Get();
     if (thread && !thread->HasShutdown()) {
@@ -409,7 +443,7 @@ void RenderCompositorVulkan::WakeUp() {
 void RenderCompositorVulkan::Fail() {
   if (!mFailed) {
     mFailed = true;
-    mCompletionTimer.Stop();
+    CancelCompletionPoll();
     WakeUp();
   }
 }

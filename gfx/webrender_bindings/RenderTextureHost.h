@@ -49,6 +49,7 @@ class VulkanImageRelease {
   VulkanImageRelease(WrVulkanRelease* aReceipt, uint64_t aValue)
       : mReceipt(aReceipt), mValue(aValue) {}
   uint64_t GetValue() const { return mValue; }
+  bool IsComplete() const { return wr_vulkan_release_is_complete(mReceipt.get()); }
   WrVulkanReleaseStatus GetStatus() const {
     return wr_vulkan_release_status(mReceipt.get());
   }
@@ -118,6 +119,7 @@ class RenderTextureHost {
   virtual wr::WrExternalImage LockVulkan(uint8_t aChannelIndex,
                                          WrVulkanExternalImages*);
   virtual uint64_t VulkanPublicationId() const { return 0; }
+  virtual uint64_t VulkanOwnerId() const { return 0; }
   // Read-only snapshot routing: false forbids importing into another registry.
   virtual bool CanReadbackVulkan(WrVulkanExternalImages*, bool) const {
     return false;

@@ -51,8 +51,13 @@ impl PendingExternalRelease {
     pub fn value(&self) -> u64 {
         self.0.value
     }
+    /// Read the completion proof already published by the registry. Never
+    /// poll the device or query a timeline while preparing another frame.
+    pub fn is_complete(&self) -> bool {
+        self.0.state.borrow().complete()
+    }
     pub fn status(&self) -> ExternalReleaseStatus {
-        if self.0.state.borrow().complete() {
+        if self.is_complete() {
             return ExternalReleaseStatus::Complete;
         }
         let healthy = self.0.owner.poll().is_ok();
@@ -463,11 +468,13 @@ impl ExternalTextureRegistry {
         node: BorrowedFd<'_>,
         layout: super::ForeignRgbLayout,
     ) -> Result<Rc<NativeImage>, String> {
-        // Several animated canvases can rotate through their buffers together.
-        // Keep room for three five-buffer streams without retaining larger images.
+        // Several animated canvases can rotate through six or more buffers
+        // each. Bound small imports separately from their backing storage.
         const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-        const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
-        const MAX_IMPORTS: usize = 16;
+        // Count DMA-BUF sizes including driver padding. Three six-buffer
+        // streams with 4 MiB backing allocations need 72 MiB to avoid churn.
+        const MAX_CACHE_BYTES: u64 = 72 * 1024 * 1024;
+        const MAX_IMPORTS: usize = 24;
         self.owner.check_foreign_node(node)?;
         let d = layout.descriptor;
         let frame = self.import_frame.get();

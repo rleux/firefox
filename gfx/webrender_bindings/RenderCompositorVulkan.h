@@ -9,6 +9,7 @@
 
 #include "RenderCompositor.h"
 #include "base/timer.h"
+#include "mozilla/LinkedList.h"
 #include "mozilla/Maybe.h"
 #if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
 #  include "X11WindowVisibility.h"
@@ -103,7 +104,9 @@ class VulkanFrameTracker {
   RenderedFrameId mCompletedFrame{1};
 };
 
-class RenderCompositorVulkan final : public RenderCompositor {
+class RenderCompositorVulkan final
+    : public RenderCompositor,
+      public LinkedListElement<RenderCompositorVulkan> {
  public:
   static bool IsRequested();
   static UniquePtr<RenderCompositor> Create(
@@ -144,10 +147,13 @@ class RenderCompositorVulkan final : public RenderCompositor {
   bool SupportAsyncScreenshot() override { return false; }
 
  private:
-  bool PollCompletions();
+  friend class VulkanImageRetirement;
+  bool PollCompletions(bool aPollDevice = true);
+  void CancelCompletionPoll();
   void UpdateWindowVisibility();
-  void ScheduleCompletionPoll();
+  void ScheduleCompletionPoll(bool aAfterNativePoll = false);
   void PollPendingFrames();
+  void CheckPendingFrames(bool aPollDevice);
   void Fail();
   void WakeUp();
 

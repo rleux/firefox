@@ -10,27 +10,42 @@
 
 #include "RenderTextureHost.h"
 #include "base/timer.h"
+#include "mozilla/LinkedList.h"
 
 namespace mozilla::wr {
+class RenderCompositorVulkan;
+
 class VulkanImageRetirement final {
  public:
+  static constexpr uint32_t kReleaseDelayMs = 12;
   using Callback = std::function<void(uint64_t, WrVulkanReleaseStatus)>;
-  void Add(VulkanImageRelease&&, Callback&&);
+  void Add(VulkanImageRelease&&, Callback&&, bool aFrameDriven = false);
+  void ConsumeCompleted();
   void Defer(std::function<void()>&&);
+  bool TrySharePoll(RenderCompositorVulkan* aCompositor);
   void Schedule();
+  void RetrySoon();
   void Poll();
   void BeginShutdown();
   void FinishShutdown();
 
  private:
+  // Bound the last return when animation stops or the window disappears.
+  static constexpr uint32_t kIdleReleaseMs = 48;
+  void Arm(uint32_t aDelayMs);
   struct Entry {
     VulkanImageRelease mRelease;
     Callback mNotify;
   };
   std::deque<Entry> mPending;
   std::deque<std::function<void()>> mCallbacks;
-  base::RepeatingTimer<VulkanImageRetirement> mTimer;
+  // Non-owning. Each compositor can join a pending poll only once.
+  LinkedList<RenderCompositorVulkan> mFramePolls;
+  base::OneShotTimer<VulkanImageRetirement> mTimer;
   bool mShuttingDown = false;
+  uint32_t mSharedPolls = 0;
+  uint32_t mPollDelayMs = 2;
+  uint64_t mWorkId = 0;
 };
 }  // namespace mozilla::wr
 #endif
