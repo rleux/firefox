@@ -166,6 +166,7 @@ impl EntryPayload {
 pub(super) struct Binder {
     pub(super) pipeline_layout: Option<Arc<PipelineLayout>>,
     payloads: [EntryPayload; hal::MAX_BIND_GROUPS],
+    assigned_slots: u32,
     /// Index of the first bind group that needs to be rebound.
     rebind_start: usize,
 }
@@ -175,11 +176,13 @@ impl Binder {
         Self {
             pipeline_layout: None,
             payloads: Default::default(),
+            assigned_slots: 0,
             rebind_start: 0,
         }
     }
     pub(super) fn reset(&mut self) {
         self.pipeline_layout = None;
+        self.assigned_slots = 0;
         for payload in self.payloads.iter_mut() {
             payload.reset();
         }
@@ -261,12 +264,14 @@ impl Binder {
         payload.group = Some(bind_group.clone());
         payload.dynamic_offsets.clear();
         payload.dynamic_offsets.extend_from_slice(offsets);
+        self.assigned_slots |= 1 << index;
 
         self.update_rebind_start_index(index);
     }
 
     pub(super) fn clear_group(&mut self, index: usize) {
         self.payloads[index].reset();
+        self.assigned_slots &= !(1 << index);
     }
 
     /// Takes the start index of the bind group range to be rebound, and clears it.
@@ -286,9 +291,9 @@ impl Binder {
     }
 
     pub(super) fn last_assigned_index(&self) -> Option<usize> {
-        self.payloads
-            .iter()
-            .rposition(|payload| payload.group.is_some())
+        self.assigned_slots
+            .checked_ilog2()
+            .map(|slot| slot as usize)
     }
 
     pub(super) fn list_active(&self) -> impl Iterator<Item = &Arc<BindGroup>> + '_ {
