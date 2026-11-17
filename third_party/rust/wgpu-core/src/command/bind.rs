@@ -261,7 +261,13 @@ impl Binder {
         offsets: &[wgt::DynamicOffset],
     ) {
         let payload = &mut self.payloads[index];
-        payload.group = Some(bind_group.clone());
+        if payload
+            .group
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, bind_group))
+        {
+            payload.group = Some(bind_group.clone());
+        }
         payload.dynamic_offsets.clear();
         payload.dynamic_offsets.extend_from_slice(offsets);
         self.assigned_slots |= 1 << index;
