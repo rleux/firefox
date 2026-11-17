@@ -1,0 +1,11 @@
+[package]
+name = "wgpu_shared"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+wgpu-core = { git = "https://github.com/gfx-rs/wgpu", rev = "f872ef51a4c01cdb0a2de7e9240d917ee9d5d2cb", default-features = false, features = ["std", "vulkan", "wgsl"] }
+wgpu-hal = { git = "https://github.com/gfx-rs/wgpu", rev = "f872ef51a4c01cdb0a2de7e9240d917ee9d5d2cb", default-features = false, features = ["vulkan"] }
+wgpu-types = { git = "https://github.com/gfx-rs/wgpu", rev = "f872ef51a4c01cdb0a2de7e9240d917ee9d5d2cb", default-features = false, features = ["std"] }
