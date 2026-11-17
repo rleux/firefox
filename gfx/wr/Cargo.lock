@@ -7309,6 +7309,8 @@ dependencies = [
  "tracy-rs",
  "webrender",
  "webrender_build",
+ "wgpu-core 31.0.0",
+ "wgpu-types 31.0.0",
  "winit",
  "yaml-rust2",
 ]
