@@ -168,6 +168,21 @@ impl wr::GpuBackend for RenderDevice {
     fn present_result(&self) -> Option<wr::PresentResult> {
         self.surface.as_ref().and_then(|s| s.outcome)
     }
+    fn window_buffer_age(&mut self, target: DrawTarget) -> Option<usize> {
+        if !self.surface.as_ref().is_some_and(|surface| surface.uses_buffer_age()) {
+            return None;
+        }
+        Some(
+            self.operation(|device| {
+                if device.prepare_default_target(target)? {
+                    Ok(device.surface.as_ref().unwrap().buffer_age())
+                } else {
+                    Ok(0)
+                }
+            })
+            .unwrap_or(0),
+        )
+    }
     fn gpu_submission_status(&mut self, poll: bool) -> Result<Option<wr::GpuSubmissionStatus>, String> {
         if poll {
             let result = self.poll();

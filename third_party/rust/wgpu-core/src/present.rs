@@ -4,7 +4,7 @@
 
 Whenever a submission detects the use of any surface texture, it adds it to the device
 tracker for the duration of the submission (temporarily, while recording).
-It's added with `UNINITIALIZED` state and transitioned into `empty()` state.
+It's added with `UNINITIALIZED` state, or `PRESENT` for preserved swapchain images.
 When this texture is presented, we remove it from the device tracker as well as
 extract it from the hub.
 !*/
@@ -162,6 +162,7 @@ impl WebGpuError for ConfigureSurfaceError {
 pub struct SurfaceOutput<T = Arc<resource::Texture>> {
     pub status: Status,
     pub texture: Option<T>,
+    pub buffer_age: usize,
 }
 
 impl Surface {
@@ -192,13 +193,22 @@ impl Surface {
         };
 
         let suf = self.raw(device.backend()).unwrap();
-        let (texture, status) = match unsafe {
+        let (texture, status, buffer_age) = match unsafe {
             suf.acquire_texture(
                 Some(core::time::Duration::from_millis(FRAME_TIMEOUT_MS as u64)),
                 device.fence.as_ref(),
             )
         } {
             Ok(ast) => {
+                #[cfg(vulkan)]
+                let buffer_age = ast
+                    .texture
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<hal::vulkan::SurfaceTexture>()
+                    .map_or(0, hal::vulkan::SurfaceTexture::buffer_age);
+                #[cfg(not(vulkan))]
+                let buffer_age = 0;
                 let texture_desc = wgt::TextureDescriptor {
                     label: hal_label(
                         Some(alloc::borrow::Cow::Borrowed("<Surface Texture>")),
@@ -265,11 +275,18 @@ impl Surface {
 
                 let texture = Arc::new(texture);
 
+                let initial_usage = if buffer_age == 0 {
+                    wgt::TextureUses::UNINITIALIZED
+                } else {
+                    // The native swapchain only reports age for initialized, successfully presented images.
+                    unsafe { texture.mark_externally_initialized() };
+                    wgt::TextureUses::PRESENT
+                };
                 device
                     .trackers
                     .lock()
                     .textures
-                    .insert_single(&texture, wgt::TextureUses::UNINITIALIZED);
+                    .insert_single(&texture, initial_usage);
 
                 if present.acquired_texture.is_some() {
                     return Err(SurfaceError::AlreadyAcquired);
@@ -281,7 +298,7 @@ impl Surface {
                 } else {
                     Status::Good
                 };
-                (Some(texture), status)
+                (Some(texture), status, buffer_age)
             }
             Err(err) => (
                 None,
@@ -298,10 +315,15 @@ impl Surface {
                         Status::Lost
                     }
                 },
+                0,
             ),
         };
 
-        Ok(SurfaceOutput { status, texture })
+        Ok(SurfaceOutput {
+            status,
+            texture,
+            buffer_age,
+        })
     }
 
     pub fn present(self: &Arc<Self>) -> Result<Status, SurfaceError> {

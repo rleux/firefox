@@ -1,7 +1,10 @@
 //! Vulkan Surface and Swapchain implementation using native Vulkan surfaces.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ash::{google, khr, vk};
 use wgpu_sync::{Mutex, MutexGuard};
@@ -29,6 +32,7 @@ pub(crate) struct NativeSurface {
     /// Set only through
     /// [`Surface::set_next_swapchain_create_chain()`](crate::vulkan::Surface::set_next_swapchain_create_chain).
     next_swapchain_create_chain: Mutex<Option<PnextChain>>,
+    preserve_contents: AtomicBool,
 }
 
 impl NativeSurface {
@@ -47,11 +51,16 @@ impl NativeSurface {
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
             next_swapchain_create_chain: Mutex::new(None),
+            preserve_contents: AtomicBool::new(false),
         }
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
         self.raw
+    }
+
+    pub(crate) fn preserve_contents(&self) {
+        self.preserve_contents.store(true, Ordering::Relaxed);
     }
 
     /// # Safety
@@ -222,6 +231,7 @@ impl Surface for NativeSurface {
             raw_view_formats.push(original_format);
         }
 
+        let preserve_contents = self.preserve_contents.load(Ordering::Relaxed);
         let mut info = vk::SwapchainCreateInfoKHR::default()
             .flags(raw_flags)
             .surface(self.raw)
@@ -238,7 +248,7 @@ impl Surface for NativeSurface {
             .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
             .composite_alpha(conv::map_composite_alpha_mode(config.composite_alpha_mode))
             .present_mode(conv::map_present_mode(config.present_mode))
-            .clipped(true)
+            .clipped(!preserve_contents)
             .old_swapchain(old_swapchain);
 
         let mut format_list_info = vk::ImageFormatListCreateInfo::default();
@@ -345,12 +355,15 @@ impl Surface for NativeSurface {
             .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
             .collect::<Vec<_>>();
 
+        let last_present = preserve_contents.then(|| alloc::vec![0; images.len()]);
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
             device: Arc::clone(&device.shared),
             images,
             views,
+            last_present,
+            present_count: 0,
             fence,
             pending_acquire: None,
             config: config.clone(),
@@ -378,6 +391,8 @@ pub(crate) struct NativeSwapchain {
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
     views: Option<Arc<crate::vulkan::SwapchainViews>>,
+    last_present: Option<Vec<usize>>,
+    present_count: usize,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
     /// The image index and suboptimal flag from a [`vkAcquireNextImageKHR`]
@@ -626,17 +641,29 @@ impl Swapchain for NativeSwapchain {
         // we should try to re-acquire using the same semaphores.
         self.advance_acquire_semaphore();
 
-        let present_semaphore_arc = self.get_present_semaphores(index);
-
         // special case for Intel Vulkan returning bizarre values (ugh)
         if self.device.vendor_id == crate::auxil::db::intel::VENDOR && index > 0x100 {
             return Err(crate::SurfaceError::Outdated);
         }
+        let present_semaphore_arc = self.get_present_semaphores(index);
+        let buffer_age = self
+            .last_present
+            .as_ref()
+            .filter(|_| !suboptimal)
+            .map_or(0, |images| {
+                let last = images[index as usize];
+                if last == 0 {
+                    0
+                } else {
+                    self.present_count - last + 1
+                }
+            });
 
         let identity = self.device.texture_identity_factory.next();
 
         let texture = crate::vulkan::SurfaceTexture {
             index,
+            buffer_age,
             texture: crate::vulkan::Texture {
                 raw: self.images[index as usize],
                 drop_guard: None,
@@ -666,6 +693,10 @@ impl Swapchain for NativeSwapchain {
         &mut self,
         _texture: crate::vulkan::SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
+        if let Some(last_present) = &mut self.last_present {
+            last_present.fill(0);
+            self.present_count = 0;
+        }
         // TODO: Current implementation no-ops
         Ok(())
     }
@@ -741,7 +772,7 @@ impl Swapchain for NativeSwapchain {
             vk_info.p_next = unsafe { chain.splice_into(vk_info.p_next) };
         }
 
-        let suboptimal = {
+        let result = {
             profiling::scope!("vkQueuePresentKHR");
             let _queue_guard = queue.device.queue_sync.lock();
             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
@@ -752,8 +783,21 @@ impl Swapchain for NativeSwapchain {
                     // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
                     _ => map_host_device_oom_and_lost_err(error).into(),
                 }
-            })?
+            })
         };
+        if let Some(last_present) = &mut self.last_present {
+            match (&result, self.present_count.checked_add(1)) {
+                (Ok(false), Some(count)) => {
+                    self.present_count = count;
+                    last_present[texture.index as usize] = count;
+                }
+                _ => {
+                    self.present_count = 0;
+                    last_present.fill(0);
+                }
+            }
+        }
+        let suboptimal = result?;
         if suboptimal {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation

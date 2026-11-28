@@ -1123,6 +1123,7 @@ impl Swapchain for DxgiSwapchain {
         let buffer = &self.buffers[index];
         let identity = self.device.texture_identity_factory.next();
         let texture = crate::vulkan::SurfaceTexture {
+            buffer_age: 0,
             index: index as u32,
             texture: crate::vulkan::Texture {
                 raw: buffer.texture.raw,

@@ -851,6 +851,7 @@ pub struct Renderer {
     /// Tracks the dirty rectangles from previous frames, to find the region
     /// of the back buffer that must be redrawn given its buffer age.
     buffer_damage_tracker: BufferDamageTracker,
+    window_damage: composite::WindowDamage,
 
     max_primitive_instance_count: usize,
     enable_instancing: bool,

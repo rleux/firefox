@@ -37,6 +37,123 @@ use crate::segment::SegmentBuilder;
 use crate::tile_cache::TileId;
 use euclid::{Scale, Transform3D, default};
 
+#[derive(PartialEq)]
+enum WindowTileSource {
+    Texture(TextureSource),
+    Color(ColorF),
+}
+
+#[derive(PartialEq)]
+struct WindowTile {
+    id: Option<TileId>,
+    source: WindowTileSource,
+    rect: DeviceRect,
+    valid: DeviceRect,
+    clip: DeviceRect,
+    rounded_clip: Option<(DeviceRect, api::BorderRadius)>,
+    z: ZBufferId,
+    kind: TileKind,
+}
+
+#[derive(Default)]
+pub(super) struct WindowDamage {
+    viewport: Option<(DeviceIntSize, ColorF)>,
+    tiles: Vec<WindowTile>,
+    history: super::BufferDamageTracker,
+}
+
+impl WindowDamage {
+    fn dirty_rect(
+        &mut self,
+        state: &CompositeState,
+        size: DeviceIntSize,
+        clear: ColorF,
+    ) -> Option<DeviceRect> {
+        let was_same_viewport = self.viewport.take() == Some((size, clear));
+        let mut stable = was_same_viewport && self.tiles.len() == state.tiles.len();
+        let mut dirty = DeviceRect::zero();
+        for (index, tile) in state.tiles.iter().enumerate() {
+            let source = match tile.surface {
+                CompositeTileSurface::Texture {
+                    surface: ResolvedSurfaceTexture::TextureCache {
+                        texture: texture @ TextureSource::TextureCache(..),
+                    },
+                } => WindowTileSource::Texture(texture),
+                CompositeTileSurface::Color { color } => WindowTileSource::Color(color),
+                _ => return None,
+            };
+            let rect = state.get_device_rect(&tile.local_rect, tile.transform_index);
+            let valid = state.get_device_rect(&tile.local_valid_rect, tile.transform_index);
+            let next = WindowTile {
+                id: tile.tile_id,
+                source,
+                rect,
+                valid,
+                clip: tile.device_clip_rect,
+                rounded_clip: tile.clip_index.map(|index| {
+                    let clip = state.get_compositor_clip(index);
+                    (clip.rect, clip.radius)
+                }),
+                z: tile.z_id,
+                kind: tile.kind,
+            };
+            if let Some(previous) = self.tiles.get_mut(index) {
+                stable &= *previous == next;
+                *previous = next;
+            } else {
+                self.tiles.push(next);
+            }
+            let rect = state.get_device_rect(&tile.local_dirty_rect, tile.transform_index);
+            if ![rect.min.x, rect.min.y, rect.max.x, rect.max.y].iter().all(|value| value.is_finite()) {
+                return None;
+            }
+            dirty = dirty.union(&rect);
+        }
+        self.viewport = Some((size, clear));
+        self.tiles.truncate(state.tiles.len());
+        stable.then_some(dirty.round_out())
+    }
+
+    fn redraw(
+        &mut self,
+        size: DeviceIntSize,
+        buffer_age: usize,
+        stable_damage: Option<DeviceRect>,
+        results: &mut RenderResults,
+    ) -> Option<PartialPresentMode> {
+        let full = DeviceRect::from_size(size.to_f32());
+        let dirty = stable_damage.map_or(full, |rect| {
+            rect.intersection(&full).unwrap_or(DeviceRect::zero())
+        });
+        let redraw = self.history.get_damage_rect(buffer_age)
+            .map_or(full, |previous| dirty.union(&previous));
+        self.history.push_dirty_rect(&dirty);
+        if !dirty.is_empty() {
+            results.dirty_rects.push(dirty.to_i32());
+        }
+        static LOG_DAMAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG_DAMAGE.get_or_init(|| std::env::var("WR_VULKAN_DAMAGE_LOG").as_deref() == Ok("1")) {
+            eprintln!("WR_VULKAN_DAMAGE age={} dirty={} redraw={} width={} height={}",
+                buffer_age, dirty.area(), redraw.area(), size.width, size.height);
+        }
+        (redraw != full).then_some(PartialPresentMode::Single { dirty_rect: redraw })
+    }
+}
+
+#[test]
+fn window_damage_accumulates_updates_for_an_older_image() {
+    let mut damage = WindowDamage::default();
+    let size = DeviceIntSize::new(64, 48);
+    let first = DeviceRect::from_origin_and_size(DevicePoint::new(4., 8.), DeviceSize::new(4., 4.));
+    let second = DeviceRect::from_origin_and_size(DevicePoint::new(12., 8.), DeviceSize::new(4., 4.));
+    assert!(damage.redraw(size, 0, None, &mut RenderResults::default()).is_none());
+    let first_redraw = damage.redraw(size, 1, Some(first), &mut RenderResults::default());
+    assert!(matches!(first_redraw, Some(PartialPresentMode::Single { dirty_rect }) if dirty_rect == first));
+    let second_redraw = damage.redraw(size, 2, Some(second), &mut RenderResults::default());
+    assert!(matches!(second_redraw, Some(PartialPresentMode::Single { dirty_rect }) if dirty_rect == first.union(&second)));
+    assert!(damage.redraw(size, 8, Some(first), &mut RenderResults::default()).is_none());
+}
+
 #[derive(Debug, Copy, Clone)]
 pub(super) struct OcclusionItemKey {
     pub tile_index: usize,
@@ -1466,6 +1583,28 @@ impl Renderer {
                     );
                 }
                 CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
+                    let present_mode = if let Some(age) = self.device.window_buffer_age(draw_target) {
+                        let state = &frame.composite_state;
+                        let eligible = matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
+                            && frame.device_rect == DeviceIntRect::from_size(device_size)
+                            && self.debug_flags
+                                .difference(DebugFlags::TEXTURE_CACHE_DBG_CLEAR_EVICTED)
+                                .is_empty()
+                            && !self.debug_overlay_state.is_enabled
+                            && frame.debug_items.is_empty()
+                            && state.external_surfaces.is_empty()
+                            && state.descriptor.external_surfaces_rect.is_empty();
+                        let damage = if eligible {
+                            self.window_damage.dirty_rect(state, device_size, self.clear_color)
+                        } else {
+                            self.window_damage.viewport = None;
+                            None
+                        };
+                        let damage = damage.filter(|_| state.dirty_rects_are_valid && !self.force_redraw);
+                        self.window_damage.redraw(device_size, age, damage, results)
+                    } else {
+                        present_mode
+                    };
                     self.composite_simple(
                         &frame.composite_state,
                         frame.device_rect.size(),

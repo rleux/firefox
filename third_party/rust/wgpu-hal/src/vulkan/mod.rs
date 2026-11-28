@@ -253,6 +253,22 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Preserve the contents of native swapchain images across successful presentations.
+    /// Call before configuring the surface.
+    ///
+    /// # Safety
+    /// The caller must initialize the whole image before presenting it for the first time
+    /// and must never let a non-Vulkan API write to the window.
+    pub unsafe fn preserve_native_swapchain_contents(&self) {
+        if let Some(surface) = self
+            .inner
+            .as_any()
+            .downcast_ref::<swapchain::NativeSurface>()
+        {
+            surface.preserve_contents();
+        }
+    }
+
     /// Returns the raw Vulkan surface handle.
     ///
     /// Returns `None` if the surface is a DXGI surface.
@@ -387,8 +403,17 @@ impl Surface {
 #[derive(Debug)]
 pub struct SurfaceTexture {
     index: u32,
+    buffer_age: usize,
     texture: Texture,
     metadata: Box<dyn swapchain::SurfaceTextureMetadata>,
+}
+
+impl SurfaceTexture {
+    /// Number of successful presents since this initialized image was presented, plus one.
+    /// Zero means the previous contents are unknown.
+    pub fn buffer_age(&self) -> usize {
+        self.buffer_age
+    }
 }
 
 impl crate::DynSurfaceTexture for SurfaceTexture {}
