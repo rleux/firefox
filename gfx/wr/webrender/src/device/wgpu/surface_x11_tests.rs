@@ -521,6 +521,86 @@ fn native_surface_status_recovery_detach_replace_and_owner_lifetimes() {
 }
 #[test]
 #[ignore = "Requires native X11, Vulkan presentation and Khronos validation"]
+fn native_surface_partial_redraw_preserves_other_pixels_and_resets_on_resize() {
+    use api::units::{DeviceIntSize, FramebufferIntRect, FramebufferIntSize};
+
+    validation_logging();
+    let window = Rc::new(unsafe { X11Window::new() });
+    testing::PRESERVE_CONTENTS.with(|value| value.set(true));
+    let mut renderer = super::super::super::render_device::RenderDevice::new_windowed(&Options {
+        window: Some(window.clone()),
+        validation: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let owner = renderer.owner.clone();
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let target = DrawTarget::new_default(DeviceIntSize::new(64, 48), true);
+    let mut reused = false;
+    for _ in 0..12 {
+        renderer.begin_frame().unwrap();
+        let age = renderer.window_buffer_age(target).unwrap();
+        let mut desc = RenderPassDescriptor {
+            target,
+            render_area: None,
+            color_load: LoadOp::Clear([0., 0., 1., 1.]),
+            depth_load: LoadOp::DontCare,
+        };
+        if age > 0 {
+            desc.color_load = LoadOp::Load;
+        }
+        renderer.begin_render_pass(&desc).unwrap();
+        if age > 0 {
+            renderer
+                .clear_target(
+                    Some([1., 0., 0., 1.]),
+                    None,
+                    Some(FramebufferIntRect::from_size(FramebufferIntSize::new(
+                        16, 48,
+                    ))),
+                )
+                .unwrap();
+        }
+        renderer.end_render_pass(StoreOp::Store).unwrap();
+        let index = renderer.end_frame().unwrap();
+        owner.wait_for(index).unwrap();
+        if age > 0 {
+            reused = true;
+            break;
+        }
+    }
+    assert!(reused);
+    let expected = |index: usize| if index % 64 < 16 { 0xff0000 } else { 0x0000ff };
+    for _ in 0..100 {
+        if window
+            .pixels([64, 48])
+            .iter()
+            .enumerate()
+            .all(|(i, &pixel)| pixel & 0xffffff == expected(i))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(window
+        .pixels([64, 48])
+        .iter()
+        .enumerate()
+        .all(|(i, &pixel)| pixel & 0xffffff == expected(i)));
+
+    window.resize([32, 24]);
+    renderer.begin_frame().unwrap();
+    let target = DrawTarget::new_default(DeviceIntSize::new(32, 24), true);
+    assert_eq!(renderer.window_buffer_age(target), Some(0));
+    renderer.end_frame().unwrap();
+    renderer.deinit();
+    drop(renderer);
+    drop(owner);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[test]
+#[ignore = "Requires native X11, Vulkan presentation and Khronos validation"]
 fn native_render_device_uses_acquired_output_and_skips_unavailable_window_passes() {
     validation_logging();
     let window = Rc::new(unsafe { X11Window::new() });
@@ -634,6 +714,7 @@ fn native_surface_present_reuses_draw_submission_but_waits_for_untouched_acquire
 
     let (window, owner, mut surface) = setup();
     let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut colors = Vec::new();
     for _ in 0..4 {
         surface.begin_frame();
         let image = surface.acquire([64, 48]).unwrap().unwrap();
@@ -651,15 +732,22 @@ fn native_surface_present_reuses_draw_submission_but_waits_for_untouched_acquire
         ));
         owner.wait_for(index).unwrap();
         presented(&window, 0x0000ff);
+        colors.push(0x0000ff);
 
         surface.begin_frame();
         drop(surface.acquire([64, 48]).unwrap().unwrap());
+        // A freshly acquired image still needs a submission, even when its pixels survive.
+        let expected = match surface.buffer_age() {
+            0 => 0x000000,
+            age => colors[colors.len() - age],
+        };
         surface.present().unwrap();
         // Presentation can reserve unused indices; wait for its actual submission.
         let presented_index = owner.queue.on_submitted_work_done(Box::new(|| {})).unwrap();
         assert!(presented_index > index);
         owner.wait_for(presented_index).unwrap();
-        presented(&window, 0x000000);
+        presented(&window, expected);
+        colors.push(expected);
     }
     drop(surface);
     drop(owner);

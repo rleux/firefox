@@ -56,6 +56,7 @@ pub(super) fn validate_display(
 pub(super) struct WindowSurface {
     raw: Arc<core::instance::Surface>,
     window: Rc<dyn SurfaceWindow>,
+    partial_redraw: bool,
 }
 impl WindowSurface {
     pub fn supports_adapter(&self, adapter: &core::instance::Adapter) -> bool {
@@ -65,6 +66,7 @@ impl WindowSurface {
     pub fn new(
         instance: &core::instance::Instance,
         window: Rc<dyn SurfaceWindow>,
+        options: SurfaceOptions,
     ) -> Result<Self, String> {
         let display = window
             .display_handle()
@@ -78,7 +80,34 @@ impl WindowSurface {
         // SurfaceWindow pins both handles; fields drop the core surface before its owner.
         let raw = unsafe { instance.create_surface(Some(display), handle) }
             .map_err(|e| format!("Creating Vulkan window surface: {e}"))?;
-        Ok(Self { raw, window })
+        let partial_redraw = cfg!(target_os = "linux")
+            && !options.transparent
+            && matches!(handle, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+            && std::env::var("WR_VULKAN_PARTIAL_REDRAW").as_deref() != Ok("0");
+        #[cfg(test)]
+        let partial_redraw =
+            testing::PRESERVE_CONTENTS.with(|value| value.replace(false)) || partial_redraw;
+        let mut window = Self {
+            raw,
+            window,
+            partial_redraw: false,
+        };
+        if partial_redraw {
+            // The X11 compositor owns all rendering to the window.
+            unsafe { window.preserve_contents()? };
+        }
+        Ok(window)
+    }
+
+    unsafe fn preserve_contents(&mut self) -> Result<(), String> {
+        let surface = self
+            .raw
+            .raw(wgt::Backend::Vulkan)
+            .and_then(|surface| surface.as_any().downcast_ref::<wgpu_hal::vulkan::Surface>())
+            .ok_or("Expected a native Vulkan window surface")?;
+        unsafe { surface.preserve_native_swapchain_contents() };
+        self.partial_redraw = true;
+        Ok(())
     }
 }
 
@@ -192,6 +221,7 @@ pub(super) struct InitialSurface {
 
 pub(super) struct Surface {
     acquired: Option<Arc<Image>>,
+    buffer_age: usize,
     window: Option<WindowSurface>,
     config: Option<wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>>>,
     options: SurfaceOptions,
@@ -207,6 +237,7 @@ impl Surface {
     pub fn new(owner: &Arc<Device>, initial: InitialSurface) -> Self {
         Self {
             acquired: None,
+            buffer_age: 0,
             window: initial.window,
             config: None,
             options: initial.options,
@@ -221,6 +252,19 @@ impl Surface {
     }
     pub fn begin_frame(&mut self) {
         self.outcome = None;
+        self.buffer_age = 0;
+    }
+    pub fn uses_buffer_age(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.partial_redraw)
+    }
+    pub fn buffer_age(&self) -> usize {
+        if self.acquired.is_some() {
+            self.buffer_age
+        } else {
+            0
+        }
     }
     pub fn configure(&mut self, size: [u32; 2]) -> Result<(), String> {
         if self.acquired.is_some() {
@@ -280,7 +324,11 @@ impl Surface {
                     .clone();
                 self.window = None;
                 self.config = None;
-                self.window = Some(WindowSurface::new(&self.owner.instance, window)?);
+                self.window = Some(WindowSurface::new(
+                    &self.owner.instance,
+                    window,
+                    self.options,
+                )?);
                 self.window
                     .as_ref()
                     .unwrap()
@@ -348,6 +396,11 @@ impl Surface {
             self.suboptimal =
                 injected_suboptimal || matches!(output.status, wgt::SurfaceStatus::Suboptimal);
             let image = Image::from_surface(texture);
+            self.buffer_age = if self.suboptimal {
+                0
+            } else {
+                output.buffer_age
+            };
             self.acquired = Some(image.clone());
             Ok(Some(image))
         } else {
@@ -426,7 +479,7 @@ impl Surface {
                 if window.display_handle().map_err(|e| e.to_string())?.as_raw() != expected {
                     return Err("Vulkan window replacement cannot change displays".into());
                 }
-                let surface = WindowSurface::new(&self.owner.instance, window)?;
+                let surface = WindowSurface::new(&self.owner.instance, window, options)?;
                 surface
                     .raw
                     .get_capabilities(&self.owner.adapter)
@@ -520,6 +573,7 @@ impl Drop for Surface {
 pub(crate) mod testing {
     use super::wgt;
     use std::cell::{Cell, RefCell};
+    thread_local! { pub static PRESERVE_CONTENTS: Cell<bool> = const { Cell::new(false) }; }
     thread_local! {
         pub static BEFORE_CONFIGURE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     }

@@ -155,6 +155,8 @@ pub trait GpuBackend {
 
     fn present_result(&self) -> Option<PresentResult> { None }
 
+    fn window_buffer_age(&mut self, _target: DrawTarget) -> Option<usize> { None }
+
     /// Polls completion without submitting work, including after a failed frame.
     fn gpu_submission_status(&mut self, _poll: bool) -> Result<Option<GpuSubmissionStatus>, String> { Ok(None) }
 

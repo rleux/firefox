@@ -72,7 +72,7 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
     let surface = options
         .window
         .as_ref()
-        .map(|window| surface::WindowSurface::new(&instance, window.clone()))
+        .map(|window| surface::WindowSurface::new(&instance, window.clone(), options.surface_options))
         .transpose()?;
     let mut adapters = instance.enumerate_adapters(wgt::Backends::VULKAN, false);
     adapters.retain(|adapter| {

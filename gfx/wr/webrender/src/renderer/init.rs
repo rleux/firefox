@@ -823,6 +823,7 @@ pub fn create_webrender_instance(
         allocated_native_surfaces: FastHashSet::default(),
         debug_overlay_state: DebugOverlayState::new(),
         buffer_damage_tracker: BufferDamageTracker::default(),
+        window_damage: Default::default(),
         max_primitive_instance_count,
         enable_instancing: options.enable_instancing,
         use_shared_instance_buffer,
