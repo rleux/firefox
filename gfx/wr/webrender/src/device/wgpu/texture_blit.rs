@@ -200,6 +200,7 @@ impl RenderDevice {
         let draw = Draw {
             pipeline,
             bindings,
+            tile_textures: None,
             vertices: self.quad.clone(),
             instances: Some(InstanceSlice {
                 buffer: instances,

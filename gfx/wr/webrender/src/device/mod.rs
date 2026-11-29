@@ -96,12 +96,26 @@ impl GlBackendConfig {
     }
 }
 
+pub(crate) const TILE_TEXTURES: usize = 16;
+
 /// A graphics API backend. Resources are created and destroyed through it,
 /// and all drawing happens inside a render pass with a pipeline bound.
 ///
 /// Vertex, instance and texel data are passed as bytes; `Device` offers the
 /// typed versions.
 pub trait GpuBackend {
+    fn supports_indexed_tiles(&self) -> bool { false }
+
+    fn draw_indexed_tile_run(
+        &mut self,
+        _textures: &[&Texture],
+        _instances: &[crate::gpu_types::CompositeInstance],
+        _projection: &euclid::default::Transform3D<f32>,
+        _state: RenderState,
+    ) {
+        unreachable!("backend does not support indexed tiles")
+    }
+
     /// Number of textures created since the last `begin_frame`.
     fn textures_created(&self) -> u32;
 
@@ -652,6 +666,15 @@ impl Device {
             self.pipeline_bound = true;
         }
         self.backend.bind_pipeline(program, &self.pending_state)
+    }
+
+    pub(crate) fn draw_tile_run(
+        &mut self,
+        textures: &[&Texture],
+        instances: &[crate::gpu_types::CompositeInstance],
+        projection: &euclid::default::Transform3D<f32>,
+    ) {
+        self.backend.draw_indexed_tile_run(textures, instances, projection, self.pending_state);
     }
 
     fn check_pipeline(&self) {

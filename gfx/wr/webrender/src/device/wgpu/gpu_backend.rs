@@ -69,6 +69,19 @@ impl RenderDevice {
 }
 
 impl wr::GpuBackend for RenderDevice {
+    fn supports_indexed_tiles(&self) -> bool {
+        self.owner.features().contains(wgt::Features::TEXTURE_BINDING_ARRAY)
+    }
+    fn draw_indexed_tile_run(
+        &mut self,
+        textures: &[&wr::Texture],
+        instances: &[crate::gpu_types::CompositeInstance],
+        projection: &Transform3D<f32>,
+        state: wr::RenderState,
+    ) {
+        self.operation(|device| device.indexed_tiles(textures, instances, projection, state));
+    }
+
     #[cfg(test)]
     fn wgpu_test_fail_submit(&mut self) {
         let encoder = self.commands().unwrap();
@@ -378,6 +391,7 @@ impl wr::GpuBackend for RenderDevice {
         });
     }
     fn delete_texture(&mut self, mut texture: wr::Texture) {
+        self.tiles.forget(texture.id);
         let result = self.textures.delete(&mut texture);
         self.record_result(result);
         texture.id = 0;
@@ -816,6 +830,7 @@ impl wr::GpuBackend for RenderDevice {
         }
         self.pass = None;
         self.last_bindings = None;
+        self.tiles = TileCache::default();
         self.skipped_pass = false;
         if self.failure.get().is_none() {
             let result = self.submit().and_then(|index| {

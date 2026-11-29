@@ -56,7 +56,7 @@ pub(super) fn draw_vertex_descriptor(
         "cs_border_segment" | "cs_border_solid" => &desc::BORDER,
         "cs_svg_filter_node" => &desc::SVG_FILTER_NODE,
         "ps_quad_mask" => &desc::MASK,
-        "composite" => &desc::COMPOSITE,
+        "composite" | "indexed_tile" => &desc::COMPOSITE,
         "ps_clear" => &desc::CLEAR,
         "ps_copy" => &desc::COPY,
         "ps_path_tile" | "ps_text_run" | "ps_split_composite" | "ps_quad_textured"
@@ -69,6 +69,7 @@ pub(super) fn draw_vertex_descriptor(
 pub(super) struct ShaderLayouts {
     pub layout: Arc<core::binding_model::PipelineLayout>,
     pub bindings: Arc<core::binding_model::BindGroupLayout>,
+    pub tile_textures: Option<Arc<core::binding_model::BindGroupLayout>>,
 }
 
 pub(super) struct PreparedShader {
@@ -196,16 +197,46 @@ fn create_layouts(owner: &Device, artifact: &ShaderArtifact) -> Result<ShaderLay
                 entries: Cow::Owned(entries),
             });
     owner.check()?;
+    let tile_textures = if artifact.name == "indexed_tile" {
+        let entries = [
+            wgt::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgt::ShaderStages::FRAGMENT,
+                ty: wgt::BindingType::Texture {
+                    sample_type: wgt::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgt::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: std::num::NonZeroU32::new(crate::device::TILE_TEXTURES as u32),
+            },
+            wgt::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgt::ShaderStages::FRAGMENT,
+                ty: wgt::BindingType::Sampler(wgt::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        Some(owner.device.create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
+            label: Some("WR tile textures".into()),
+            entries: Cow::Borrowed(&entries),
+        }))
+    } else {
+        None
+    };
+    let mut groups = vec![Some(bindings.clone())];
+    if let Some(tiles) = &tile_textures {
+        groups.push(Some(tiles.clone()));
+    }
     let layout =
         owner
             .device
             .create_pipeline_layout(&core::binding_model::PipelineLayoutDescriptor {
                 label: Some("WR draw pipeline".into()),
-                bind_group_layouts: Cow::Owned(vec![Some(bindings.clone())]),
+                bind_group_layouts: Cow::Owned(groups),
                 immediate_size: 0,
             });
     owner.check()?;
-    Ok(ShaderLayouts { layout, bindings })
+    Ok(ShaderLayouts { layout, bindings, tile_textures })
 }
 
 fn validate_shader_interface(

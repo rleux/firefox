@@ -24,9 +24,14 @@ use std::{
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
+#[path = "indexed_tiles.rs"]
+mod indexed_tiles;
+use indexed_tiles::TileCache;
+
 struct Draw {
     pipeline: Arc<DrawPipeline>,
     bindings: Arc<core::binding_model::BindGroup>,
+    tile_textures: Option<Arc<core::binding_model::BindGroup>>,
     vertices: Arc<core::resource::Buffer>,
     instances: Option<InstanceSlice>,
     indices: Option<(Arc<core::resource::Buffer>, wgt::IndexFormat)>,
@@ -164,6 +169,7 @@ pub(in crate::device) struct RenderDevice {
     external_images: Option<std::rc::Rc<super::ExternalTextureRegistry>>,
     pass: Option<Pass>,
     samplers: Samplers,
+    tiles: TileCache,
     last_bindings: Option<DrawBindings>,
     blit_pipelines: crate::internal_types::FastHashMap<wgt::TextureFormat, Arc<DrawPipeline>>,
     clear_pipelines: crate::internal_types::FastHashMap<
@@ -248,6 +254,7 @@ impl RenderDevice {
             external_images: super::ExternalTextureRegistry::new(&owner).ok(),
             pass: None,
             samplers,
+            tiles: TileCache::default(),
             last_bindings: None,
             blit_pipelines: Default::default(),
             clear_pipelines: Default::default(),
@@ -316,6 +323,7 @@ impl RenderDevice {
                 let _ = self.failure.set(error);
                 self.pass = None;
                 self.last_bindings = None;
+                self.tiles = TileCache::default();
                 self.ordered_commands.clear();
                 #[cfg(target_os = "linux")]
                 if let Some(native) = &self.external_images {
@@ -680,6 +688,9 @@ impl RenderDevice {
                     &[]
                 },
             );
+            if let Some(group) = draw.tile_textures {
+                native.set_bind_group(1, Some(group), &[]);
+            }
             native.set_viewport(
                 draw.viewport.min.x as f32,
                 draw.viewport.min.y as f32,
@@ -802,6 +813,7 @@ impl RenderDevice {
         Ok(Some(Draw {
             pipeline,
             bindings,
+            tile_textures: None,
             vertices: self.quad.clone(),
             instances: Some(InstanceSlice {
                 buffer: instances,
@@ -1047,6 +1059,7 @@ impl RenderDevice {
         let draw = Draw {
             pipeline,
             bindings,
+            tile_textures: None,
             vertices,
             instances: instance_buffer,
             indices: index_buffer,

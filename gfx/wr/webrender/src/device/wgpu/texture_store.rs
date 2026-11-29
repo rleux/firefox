@@ -252,6 +252,10 @@ impl TextureStore {
             .ok_or_else(|| "Unknown Vulkan texture handle".into())
     }
 
+    pub fn sampled_view(&self, handle: &TextureHandle) -> Result<&Arc<super::core::resource::TextureView>, String> {
+        Ok(&self.entry(handle)?.color.sampled)
+    }
+
     pub fn image(&self, handle: &TextureHandle) -> Result<Arc<Texture>, String> {
         Ok(self.entry(handle)?.color.clone())
     }

@@ -391,6 +391,7 @@ pub fn build(
             binaries[0].to_str().unwrap(), binaries[1].to_str().unwrap(), active_inputs.join(","), texture_entries.join(","), digest.finish()));
     }
     generated.push_str("];\n");
+    generated.push_str(&indexed_tile_shader(res, out, compiler)?);
     fs::write(out.join("vulkan_shaders.rs"), generated)?;
     println!(
         "Validated {variant_count} Vulkan variants ({} stages) with spirv-val",
@@ -424,3 +425,41 @@ mod tests {
 
 #[cfg(all(test, feature = "gecko-core-shader-tests"))]
 mod timestamp_normalization_tests;
+
+fn indexed_tile_shader(res: &Path, out: &Path, compiler: Compiler) -> io::Result<String> {
+    let stages = ["vert", "frag"].map(|suffix| res.join(format!("indexed_tile.{suffix}")));
+    let binaries = ["vert", "frag"].map(|suffix| out.join(format!("indexed_tile.{suffix}.spv")));
+    for (source, binary) in stages.iter().zip(&binaries) {
+        compiler.compile(source, binary)?;
+    }
+    compiler.link(&stages, out)?;
+    let vertex = compiler.reflect(&binaries[0])?;
+    vertex.check_stage("Vertex")?;
+    assert!(vertex.projection && vertex.textures.is_empty() && vertex.storage_buffers.is_empty());
+    let fragment = compiler.reflect(&binaries[1])?;
+    assert_eq!(fragment.entry_points, [("Fragment".into(), "main".into())]);
+    assert_eq!(fragment.extensions, ["\"SPV_EXT_descriptor_indexing\""]);
+    assert!(fragment.capabilities.iter().all(|cap| matches!(cap.as_str(),
+        "Shader" | "ShaderNonUniform" | "SampledImageArrayNonUniformIndexing")));
+    assert!(fragment.tile_sampler && !fragment.projection && fragment.textures.is_empty()
+        && fragment.storage_buffers.is_empty() && fragment.samplers.is_empty());
+    assert_eq!(vertex.outputs, fragment.inputs);
+    let inputs: Vec<_> = vertex.inputs.iter().map(|(name, attr)| {
+        format!("VertexInput {{ name: {name:?}, location: {}, scalar: ScalarType::{}, components: {} }}",
+            attr.location, attr.scalar, attr.components)
+    }).collect();
+    let mut hash = DefaultHasher::new();
+    for binary in &binaries {
+        fs::read(binary)?.hash(&mut hash);
+    }
+    Ok(format!(r#"
+pub const TILE_ARRAY_SIZE: usize = {count};
+pub static TILE_SHADER: ShaderArtifact = ShaderArtifact {{
+    name: "indexed_tile", features: "", inputs: &[{inputs}], projection_stages: 1,
+    varying_locations: 2, vertex: include_bytes!({vert:?}), fragment: include_bytes!({frag:?}),
+    textures: &[], storage_buffers: &[], buffer_tables: false, digest: {digest}
+}};
+"#, count = fragment.tile_array_size.unwrap(), inputs = inputs.join(","),
+        vert = fs::canonicalize(&binaries[0])?, frag = fs::canonicalize(&binaries[1])?,
+        digest = hash.finish()))
+}

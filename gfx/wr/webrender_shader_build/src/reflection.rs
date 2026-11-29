@@ -51,6 +51,8 @@ pub(super) struct Reflection {
     pub storage_buffers: BTreeMap<u32, (String, &'static str)>,
     pub samplers: Vec<u32>,
     pub projection: bool,
+    pub tile_array_size: Option<u32>,
+    pub tile_sampler: bool,
 }
 
 #[cfg(feature = "glslang")]
@@ -61,6 +63,7 @@ pub(super) use glslang::reflect;
 impl Reflection {
     pub(super) fn check_stage(&self, stage: &str) -> std::io::Result<()> {
         if self.entry_points != [(stage.to_owned(), "main".to_owned())]
+            || self.tile_array_size.is_some() || self.tile_sampler
             || !self.extensions.is_empty()
             || self.capabilities.iter().any(|capability| {
                 !matches!(

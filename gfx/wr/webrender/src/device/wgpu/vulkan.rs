@@ -134,6 +134,20 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
     {
         return Err("WebRender requires Vulkan shader passthrough support".into());
     }
+    let indexing = wgt::Features::TEXTURE_BINDING_ARRAY
+        | wgt::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+        | wgt::Features::PARTIALLY_BOUND_BINDING_ARRAY;
+    let available = adapter.features();
+    #[cfg(feature = "shared-webgpu")]
+    let available = shared.as_ref().map_or(available, |ctx| *ctx.device.features());
+    let limits = adapter.limits();
+    let tile_features = if available.contains(indexing)
+        && limits.max_binding_array_elements_per_shader_stage >= crate::device::TILE_TEXTURES as u32
+    {
+        indexing
+    } else {
+        wgt::Features::empty()
+    };
     let mut desc = core::device::DeviceDescriptor {
         label: Some("WebRender Vulkan".into()),
         required_features: adapter.features()
@@ -143,8 +157,9 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
                 | wgt::Features::TEXTURE_FORMAT_16BIT_NORM
                 | wgt::Features::TEXTURE_COMPONENT_SWIZZLE
                 | wgt::Features::PASSTHROUGH_SHADERS)
+            | tile_features
             | primary_buffer_features(adapter.features(), adapter.get_info().device_type),
-        required_limits: adapter.limits(),
+        required_limits: limits,
         ..Default::default()
     };
     #[cfg(test)]

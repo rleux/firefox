@@ -326,6 +326,51 @@ fn native_backend_streams_instances_with_staging_fallback() {
 }
 
 #[test]
+#[ignore = "Requires Vulkan descriptor indexing and the Khronos validation layer"]
+fn indexed_tile_run_preserves_order_and_texture_updates() {
+    use crate::gpu_types::CompositeInstance;
+
+    let mut device = backend();
+    assert!(device.supports_indexed_tiles());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    device.begin_frame();
+    let mut solid_texture = |color: [u8; 4]| {
+        let texture = device.create_texture(
+            ImageBufferKind::Texture2D, ImageFormat::RGBA8, 1, 1, TextureFilter::Nearest, None,
+        );
+        device.upload_texture_immediate(&texture, &color);
+        texture
+    };
+    let red = solid_texture([255, 0, 0, 255]);
+    let translucent = solid_texture([0, 128, 0, 128]);
+    let size = DeviceIntSize::new(4, 2);
+    let rect = DeviceRect::from_size(size.to_f32());
+    let first = CompositeInstance::new(rect, rect, api::PremultipliedColorF::WHITE, (false, false), None);
+    let mut overlap = CompositeInstance::new(rect, DeviceRect::from_origin_and_size(
+        DevicePoint::new(1., 0.), DeviceSize::new(2., 2.)),
+        api::PremultipliedColorF::WHITE, (true, false), None);
+    overlap.texture_index = 1.;
+    let projection = Transform3D::ortho(0., 4., 0., 2., -1., 1.);
+    device.begin_render_pass(&pass(size));
+    device.set_blend_mode(BlendMode::PremultipliedAlpha);
+    device.draw_tile_run(&[&red, &translucent], &[first.clone(), overlap], &projection);
+    device.clear_rect(DeviceIntRect::from_size(DeviceIntSize::new(1, 2)).cast_unit(),
+        Some([0., 0., 1., 1.]), None);
+    device.upload_texture_immediate(&red, &[255, 255, 0, 255]);
+    device.set_scissor(Some(DeviceIntRect::from_origin_and_size(
+        DeviceIntPoint::new(3, 0), DeviceIntSize::new(1, 2)).cast_unit()));
+    device.draw_tile_run(&[&red], &[first], &projection);
+    device.delete_texture(red);
+    device.delete_texture(translucent);
+    device.end_render_pass(StoreOp::Store);
+    device.end_frame();
+    assert_eq!(pixels(&mut device, size),
+        [0, 0, 255, 255, 127, 128, 0, 255, 127, 128, 0, 255, 255, 255, 0, 255].repeat(2));
+    device.deinit();
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
 fn native_backend_orders_texture_uploads_between_draws() {
     let mut device = backend();
