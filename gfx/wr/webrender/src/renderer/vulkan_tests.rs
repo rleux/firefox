@@ -82,7 +82,10 @@ fn renderer_with_clear_color(clear_color: ColorF) -> (Renderer, RenderApi, mpsc:
 #[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
 fn vulkan_renderer_draws_a_display_list_through_device_construction() {
+    let draws = &crate::wgpu::tests::UNBOUND_PRIMITIVE_DRAWS;
+    draws.set(Some(0));
     render_display_list(false);
+    assert!(draws.take().unwrap() > 0);
 }
 
 #[test]

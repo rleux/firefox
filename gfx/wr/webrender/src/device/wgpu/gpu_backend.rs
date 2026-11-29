@@ -47,6 +47,19 @@ impl RenderDevice {
         self.operation::<()>(|_| Err(format!("Vulkan {operation} is not supported")));
     }
 
+    pub(super) fn external_texture_image(&self, external: &wr::ExternalTexture) -> Result<Arc<Image>> {
+        if external.id != 0 {
+            #[cfg(target_os = "linux")]
+            return self.external_images.as_ref().ok_or("Native images unavailable")?.image(external.id);
+            #[cfg(not(target_os = "linux"))]
+            return Err("Vulkan native external images are unavailable".into());
+        }
+        if external.target != ImageBufferKind::Texture2D {
+            return Err("Vulkan external textures require Texture2D".into());
+        }
+        Image::new(&self.owner, 1, 1, wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, false)
+    }
+
     fn draw_quads(&mut self, indices: i32, instances: i32, base: u32) {
         self.operation(|device| {
             if indices == 0 || instances == 0 {
@@ -68,7 +81,30 @@ impl RenderDevice {
     }
 }
 
+impl crate::renderer::primitive_pass::PrimitivePassEncoder for RenderDevice {
+    fn draw_primitive_pass(&mut self, pass: crate::renderer::primitive_pass::PrimitivePass<'_>) {
+        #[cfg(test)]
+        let probe = crate::wgpu::tests::UNBOUND_PRIMITIVE_DRAWS.get().map(|count| {
+            wr::GpuBackend::reset_state(self);
+            (count, self.pass.as_ref().map_or(0, |p| p.pending.len()))
+        });
+        self.operation(|device| device.primitive_pass(pass));
+        #[cfg(test)]
+        if let Some((count, previous)) = probe {
+            assert!(self.programs.current().is_err());
+            assert!(self.vertex_arrays.bound.is_none());
+            assert!(self.textures.all_slots_unbound());
+            let queued = self.pass.as_ref().map_or(0, |p| p.pending.len());
+            crate::wgpu::tests::UNBOUND_PRIMITIVE_DRAWS.set(Some(count + queued.saturating_sub(previous)));
+        }
+    }
+}
+
 impl wr::GpuBackend for RenderDevice {
+    fn primitive_pass_encoder(&mut self) -> Option<&mut dyn crate::renderer::primitive_pass::PrimitivePassEncoder> {
+        Some(self)
+    }
+
     fn supports_indexed_tiles(&self) -> bool {
         self.owner.features().contains(wgt::Features::TEXTURE_BINDING_ARRAY)
     }
@@ -248,37 +284,8 @@ impl wr::GpuBackend for RenderDevice {
     }
     fn bind_external_texture(&mut self, slot: wr::TextureSlot, external: &wr::ExternalTexture) {
         self.operation(|device| {
-            if external.id != 0 {
-                #[cfg(target_os = "linux")]
-                {
-                    let image = device
-                        .external_images
-                        .as_ref()
-                        .ok_or("Native images unavailable")?
-                        .image(external.id)?;
-                    return device.textures.bind_external_image(
-                        slot,
-                        image,
-                        external.image_rendering,
-                    );
-                }
-                #[cfg(not(target_os = "linux"))]
-                return Err("Vulkan native external images are unavailable".into());
-            }
-            if external.target != ImageBufferKind::Texture2D {
-                return Err("Vulkan external textures require Texture2D".into());
-            }
-            let image = Image::new(
-                &device.owner,
-                1,
-                1,
-                wgt::TextureFormat::Rgba8Unorm,
-                TextureFilter::Nearest,
-                false,
-            )?;
-            device
-                .textures
-                .bind_external_image(slot, image, external.image_rendering)
+            let image = device.external_texture_image(external)?;
+            device.textures.bind_external_image(slot, image, external.image_rendering)
         });
     }
     fn begin_render_pass(&mut self, descriptor: &RenderPassDescriptor) {
@@ -831,6 +838,7 @@ impl wr::GpuBackend for RenderDevice {
         self.pass = None;
         self.last_bindings = None;
         self.tiles = TileCache::default();
+        self.primitives = PrimitivePipelines::default();
         self.skipped_pass = false;
         if self.failure.get().is_none() {
             let result = self.submit().and_then(|index| {

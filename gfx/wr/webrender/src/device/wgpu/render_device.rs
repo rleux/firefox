@@ -27,6 +27,9 @@ type Result<T, E = String> = std::result::Result<T, E>;
 #[path = "indexed_tiles.rs"]
 mod indexed_tiles;
 use indexed_tiles::TileCache;
+#[path = "primitive_pass.rs"]
+mod primitive_pass;
+use primitive_pass::PrimitivePipelines;
 
 struct Draw {
     pipeline: Arc<DrawPipeline>,
@@ -139,7 +142,7 @@ impl InstanceArena {
 struct DrawBindings {
     pipeline: Arc<DrawPipeline>,
     projection: Option<Arc<core::resource::Buffer>>,
-    textures: Vec<(Arc<core::resource::TextureView>, TextureFilter)>,
+    textures: smallvec::SmallVec<[(Arc<core::resource::TextureView>, TextureFilter); 8]>,
     raw: Arc<core::binding_model::BindGroup>,
 }
 
@@ -170,6 +173,7 @@ pub(in crate::device) struct RenderDevice {
     pass: Option<Pass>,
     samplers: Samplers,
     tiles: TileCache,
+    primitives: PrimitivePipelines,
     last_bindings: Option<DrawBindings>,
     blit_pipelines: crate::internal_types::FastHashMap<wgt::TextureFormat, Arc<DrawPipeline>>,
     clear_pipelines: crate::internal_types::FastHashMap<
@@ -255,6 +259,7 @@ impl RenderDevice {
             pass: None,
             samplers,
             tiles: TileCache::default(),
+            primitives: PrimitivePipelines::default(),
             last_bindings: None,
             blit_pipelines: Default::default(),
             clear_pipelines: Default::default(),
@@ -324,6 +329,7 @@ impl RenderDevice {
                 self.pass = None;
                 self.last_bindings = None;
                 self.tiles = TileCache::default();
+                self.primitives = PrimitivePipelines::default();
                 self.ordered_commands.clear();
                 #[cfg(target_os = "linux")]
                 if let Some(native) = &self.external_images {
@@ -846,6 +852,41 @@ impl RenderDevice {
         self.pass = Some(pass);
         Ok(())
     }
+    fn draw_bindings(
+        &mut self,
+        pipeline: &Arc<DrawPipeline>,
+        uniform: Option<Arc<core::resource::Buffer>>,
+        textures: smallvec::SmallVec<[(Arc<core::resource::TextureView>, TextureFilter); 8]>,
+    ) -> Result<Arc<core::binding_model::BindGroup>> {
+        if let Some(cached) = self.last_bindings.as_ref().filter(|cached| {
+            Arc::ptr_eq(&cached.pipeline, pipeline)
+                && match (&cached.projection, &uniform) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && cached.textures.len() == textures.len()
+                && cached
+                    .textures
+                    .iter()
+                    .zip(&textures)
+                    .all(|((a, af), (b, bf))| Arc::ptr_eq(a, b) && af == bf)
+        }) {
+            Ok(cached.raw.clone())
+        } else {
+            let raw = pipeline
+                .create_bindings(uniform.clone(), &textures, &[], &self.samplers)
+                .map_err(|e| e.to_string())?;
+            self.last_bindings = Some(DrawBindings {
+                pipeline: pipeline.clone(),
+                projection: uniform,
+                textures,
+                raw: raw.clone(),
+            });
+            Ok(raw)
+        }
+    }
+
     pub fn draw(
         &mut self,
         first: i32,
@@ -887,7 +928,7 @@ impl RenderDevice {
             )
             .map_err(|e| e.to_string())?;
         let program = self.programs.current()?;
-        let mut textures = Vec::new();
+        let mut textures = smallvec::SmallVec::new();
         for (binding, slot) in program.shader.textures.iter().zip(&program.slots) {
             let resource = self
                 .textures
@@ -931,33 +972,7 @@ impl RenderDevice {
         } else {
             None
         };
-        let bindings = if let Some(cached) = self.last_bindings.as_ref().filter(|cached| {
-            Arc::ptr_eq(&cached.pipeline, &pipeline)
-                && match (&cached.projection, &uniform) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => true,
-                    _ => false,
-                }
-                && cached.textures.len() == textures.len()
-                && cached
-                    .textures
-                    .iter()
-                    .zip(&textures)
-                    .all(|((a, af), (b, bf))| Arc::ptr_eq(a, b) && af == bf)
-        }) {
-            cached.raw.clone()
-        } else {
-            let raw = pipeline
-                .create_bindings(uniform.clone(), &textures, &[], &self.samplers)
-                .map_err(|e| e.to_string())?;
-            self.last_bindings = Some(DrawBindings {
-                pipeline: pipeline.clone(),
-                projection: uniform,
-                textures,
-                raw: raw.clone(),
-            });
-            raw
-        };
+        let bindings = self.draw_bindings(&pipeline, uniform, textures)?;
         let vertex_arrays = &self.vertex_arrays;
         let array = vertex_arrays
             .bound

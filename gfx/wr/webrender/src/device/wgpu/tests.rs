@@ -6,6 +6,10 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+thread_local! {
+    pub(crate) static UNBOUND_PRIMITIVE_DRAWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
 struct Logger;
 impl log::Log for Logger {

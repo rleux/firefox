@@ -62,7 +62,7 @@ pub const IMAGE_BUFFER_KINDS: [ImageBufferKind; 4] = [
 
 /// The texture slot each sampler reads from, fixed on every program when it
 /// is linked. Names absent from a given shader are skipped.
-const SAMPLER_BINDINGS: &[(&'static str, TextureSampler)] = &[
+pub(crate) const SAMPLER_BINDINGS: &[(&'static str, TextureSampler)] = &[
     ("sColor0", TextureSampler::Color0),
     ("sColor1", TextureSampler::Color1),
     ("sColor2", TextureSampler::Color2),
@@ -1153,6 +1153,12 @@ impl Shaders {
     ) -> &mut LazilyCompiledShader {
         let shader_handle = self.get_handle(key, features, debug_flags);
         self.loader.get(shader_handle)
+    }
+
+    #[cfg(all(feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+    pub(crate) fn primitive_variant(&self, handle: ShaderHandle) -> (&'static str, &[&'static str]) {
+        let shader = &self.loader.shaders[handle.0];
+        (shader.name, &shader.features)
     }
 
     pub fn get_handle(

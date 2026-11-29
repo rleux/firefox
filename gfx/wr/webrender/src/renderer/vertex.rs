@@ -563,6 +563,19 @@ impl VertexDataRing {
         uploaded
     }
 
+    #[cfg(all(feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+    pub(super) fn primitive_table(&self, sampler: super::TextureSampler) -> Option<&Texture> {
+        use super::TextureSampler::*;
+        let set = &self.sets[self.current];
+        match sampler {
+            PrimitiveHeadersF => set.prim_header_f_texture.texture.as_ref(),
+            PrimitiveHeadersI => set.prim_header_i_texture.texture.as_ref(),
+            TransformPalette => set.transforms_texture.texture.as_ref(),
+            RenderTasks => set.render_task_texture.texture.as_ref(),
+            _ => unreachable!("not a vertex data table"),
+        }
+    }
+
     /// GPU memory consumed by the textures in the ring.
     pub fn gpu_size_in_bytes(&self) -> usize {
         self.sets.iter().map(|set| set.size_in_bytes()).sum()

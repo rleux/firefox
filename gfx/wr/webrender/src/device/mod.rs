@@ -104,6 +104,11 @@ pub(crate) const TILE_TEXTURES: usize = 16;
 /// Vertex, instance and texel data are passed as bytes; `Device` offers the
 /// typed versions.
 pub trait GpuBackend {
+    #[cfg(all(feature = "vulkan", any(target_os = "linux", target_os = "windows", target_os = "android")))]
+    fn primitive_pass_encoder(&mut self) -> Option<&mut dyn crate::renderer::primitive_pass::PrimitivePassEncoder> {
+        None
+    }
+
     fn supports_indexed_tiles(&self) -> bool { false }
 
     fn draw_indexed_tile_run(
