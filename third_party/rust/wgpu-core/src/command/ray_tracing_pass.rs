@@ -398,7 +398,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
             }
         }
 
-        flush_bindings_helper(&mut self.pass)?;
+        flush_bindings_helper(&mut self.pass, false)?;
 
         CommandEncoder::drain_barriers(
             self.pass.base.raw_encoder,
