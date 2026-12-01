@@ -998,6 +998,8 @@ pub enum RenderPassErrorInner {
     MissingOcclusionQuerySet,
     #[error(transparent)]
     DestroyedResource(#[from] DestroyedResourceError),
+    #[error("Native attachment clears require Vulkan, no multiview, and an existing color attachment zero")]
+    UnsupportedAttachmentClear,
     #[error("The compute pass has already been ended and no further commands can be recorded")]
     PassEnded,
     #[error(transparent)]
@@ -1100,6 +1102,7 @@ impl WebGpuError for RenderPassError {
             | RenderPassErrorInner::MultiViewDimensionMismatch
             | RenderPassErrorInner::TooManyMultiviewViews
             | RenderPassErrorInner::MissingOcclusionQuerySet
+            | RenderPassErrorInner::UnsupportedAttachmentClear
             | RenderPassErrorInner::PassEnded => ErrorType::Validation,
         }
     }
@@ -2322,6 +2325,7 @@ pub(super) fn encode_render_pass(
             | ArcRenderCommand::SetStencilReference(_)
             | ArcRenderCommand::SetViewport { .. }
             | ArcRenderCommand::SetScissor(_)
+            | ArcRenderCommand::ClearAttachments { .. }
             | ArcRenderCommand::SetImmediate { .. }
             | ArcRenderCommand::Draw { .. }
             | ArcRenderCommand::DrawIndexed { .. }
@@ -2518,6 +2522,9 @@ pub(super) fn encode_render_pass(
                 ArcRenderCommand::SetScissor(rect) => {
                     let scope = PassErrorScope::SetScissorRect;
                     set_scissor(&mut state, rect).map_pass_err(scope)?;
+                }
+                ArcRenderCommand::ClearAttachments { color, depth, rect } => {
+                    clear_attachments(&mut state, color, depth, rect).map_pass_err(pass_scope)?;
                 }
                 ArcRenderCommand::Draw {
                     vertex_count,
@@ -3141,6 +3148,45 @@ fn set_scissor(state: &mut State, rect: Rect<u32>) -> Result<(), RenderPassError
     };
     unsafe {
         state.pass.base.raw_encoder.set_scissor_rect(&r);
+    }
+    Ok(())
+}
+
+fn clear_attachments(
+    state: &mut State,
+    color: Option<Color>,
+    depth: Option<f32>,
+    rect: Rect<u32>,
+) -> Result<(), RenderPassErrorInner> {
+    if (color.is_none() && depth.is_none()) || rect.w == 0 || rect.h == 0 {
+        return Ok(());
+    }
+    if state.pass.base.device.backend() != wgt::Backend::Vulkan
+        || state.info.multiview_mask.is_some()
+    {
+        return Err(RenderPassErrorInner::UnsupportedAttachmentClear);
+    }
+    if rect.x.saturating_add(rect.w) > state.info.extent.width
+        || rect.y.saturating_add(rect.h) > state.info.extent.height
+    {
+        return Err(RenderCommandError::InvalidScissorRect(rect, state.info.extent).into());
+    }
+    let color = color.map(|value| {
+        state.info.context.attachments.colors.first().copied().flatten()
+            .map(|format| (value, format))
+            .ok_or(RenderPassErrorInner::UnsupportedAttachmentClear)
+    }).transpose()?;
+    if let Some(value) = depth {
+        if !(0.0..=1.0).contains(&value) || state.info.is_depth_read_only
+            || !state.info.context.attachments.depth_stencil.is_some_and(|f| f.has_depth_aspect())
+        {
+            return Err(RenderPassErrorInner::InvalidDepthOps);
+        }
+    }
+    unsafe {
+        state.pass.base.raw_encoder.clear_attachments(
+            color, depth, &hal::Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+        );
     }
     Ok(())
 }
@@ -3943,6 +3989,21 @@ impl RenderPass {
             self.device
                 .handle_error(err, self.label(), "RenderPass::set_scissor_rect");
         }
+    }
+
+    /// Clear color attachment zero and/or depth in a Vulkan pass.
+    pub fn clear_attachments(&mut self, color: Option<Color>, depth: Option<f32>, rect: Rect<u32>) {
+        if let Err(error) = self.clear_attachments_inner(color, depth, rect) {
+            self.device.handle_error(error, self.label(), "RenderPass::clear_attachments");
+        }
+    }
+
+    fn clear_attachments_inner(
+        &mut self, color: Option<Color>, depth: Option<f32>, rect: Rect<u32>,
+    ) -> Result<(), PassStateError> {
+        let base = pass_base!(self, PassErrorScope::Pass);
+        base.commands.push(ArcRenderCommand::ClearAttachments { color, depth, rect });
+        Ok(())
     }
 
     fn set_immediates_inner(&mut self, offset: u32, data: &[u8]) -> Result<(), PassStateError> {

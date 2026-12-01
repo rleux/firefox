@@ -42,12 +42,26 @@ struct Draw {
     count: u32,
     instance_count: u32,
     scissor: DeviceIntRect,
-    viewport: DrawViewport,
 }
 
-enum DrawViewport {
-    Pass,
-    Clear(f32),
+enum PassCommand {
+    Draw(Draw),
+    Clear {
+        rect: DeviceIntRect,
+        color: Option<[f32; 4]>,
+        depth: Option<f32>,
+    },
+}
+
+impl From<Draw> for PassCommand {
+    fn from(draw: Draw) -> Self { Self::Draw(draw) }
+}
+
+#[cfg(test)]
+impl PassCommand {
+    fn draw(&self) -> &Draw {
+        match self { Self::Draw(draw) => draw, _ => panic!("expected draw") }
+    }
 }
 
 #[derive(Default)]
@@ -56,7 +70,7 @@ struct InlineDrawState {
     pipeline: Option<*const core::pipeline::RenderPipeline>,
     binding: Option<*const core::binding_model::BindGroup>,
     tile_textures: Option<*const core::binding_model::BindGroup>,
-    viewport: Option<(DeviceIntRect, [f32; 2])>,
+    viewport_set: bool,
     scissor: Option<DeviceIntRect>,
     quad_bound: bool,
 }
@@ -335,7 +349,7 @@ struct Pass {
     viewport: DeviceIntRect,
     scissor: Option<DeviceIntRect>,
     started: bool,
-    pending: Vec<Draw>,
+    pending: Vec<PassCommand>,
 }
 
 pub(in crate::device) struct RenderDevice {
@@ -360,11 +374,6 @@ pub(in crate::device) struct RenderDevice {
     projections: ProjectionCache,
     pending_mipmaps: Vec<Arc<Image>>,
     blit_pipelines: crate::internal_types::FastHashMap<wgt::TextureFormat, Arc<DrawPipeline>>,
-    clear_bindings: Vec<(DeviceIntSize, Arc<core::binding_model::BindGroup>)>,
-    clear_pipelines: crate::internal_types::FastHashMap<
-        (wgt::TextureFormat, bool, bool, bool),
-        Arc<DrawPipeline>,
-    >,
     quad: Arc<core::resource::Buffer>,
     quad_indices: Arc<core::resource::Buffer>,
     fallback: Arc<Image>,
@@ -452,8 +461,6 @@ impl RenderDevice {
             projections: ProjectionCache::default(),
             pending_mipmaps: Vec::new(),
             blit_pipelines: Default::default(),
-            clear_pipelines: Default::default(),
-            clear_bindings: Vec::new(),
             quad,
             quad_indices,
             fallback,
@@ -842,7 +849,7 @@ impl RenderDevice {
                 LoadOp::Clear(d) => Some(d),
                 _ => None,
             };
-            if let Some(clear) = self.clear_draw(&mut pass, area, color, depth)? {
+            if let Some(clear) = Self::clear_command(&pass, area, color, depth)? {
                 pass.pending.insert(0, clear);
             }
         }
@@ -871,7 +878,7 @@ impl RenderDevice {
                     depth: core::command::PassChannel {
                         load_op: Some(match depth_load {
                             LoadOp::Clear(d) if whole => wgt::LoadOp::Clear(Some(d)),
-                            LoadOp::DontCare if whole => wgt::LoadOp::Clear(Some(1.0)),
+                            LoadOp::DontCare => wgt::LoadOp::Clear(Some(1.0)),
                             _ => wgt::LoadOp::Load,
                         }),
                         store_op: Some(if depth_store == StoreOp::Discard {
@@ -891,7 +898,23 @@ impl RenderDevice {
             ..Default::default()
         });
         let mut state = InlineDrawState::default();
-        for draw in pass.pending.drain(..) {
+        for command in pass.pending.drain(..) {
+            let draw = match command {
+                PassCommand::Draw(draw) => draw,
+                PassCommand::Clear { rect, color, depth } => {
+                    native.clear_attachments(
+                        color.map(|c| wgt::Color {
+                            r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64,
+                        }),
+                        depth,
+                        core::command::Rect {
+                            x: rect.min.x as u32, y: rect.min.y as u32,
+                            w: rect.width() as u32, h: rect.height() as u32,
+                        },
+                    );
+                    continue;
+                }
+            };
             let pipeline = Arc::as_ptr(&draw.pipeline.raw);
             let pipeline_changed = state.pipeline.replace(pipeline) != Some(pipeline);
             if pipeline_changed {
@@ -913,19 +936,13 @@ impl RenderDevice {
                     state.tile_textures = Some(binding);
                 }
             }
-            let (viewport, depth) = match draw.viewport {
-                DrawViewport::Pass => (pass.viewport, [0.0, 1.0]),
-                DrawViewport::Clear(depth) => (full, [depth, depth]),
-            };
-            if state.viewport.replace((viewport, depth)) != Some((viewport, depth)) {
+            if !state.viewport_set {
                 native.set_viewport(
-                    viewport.min.x as f32,
-                    viewport.min.y as f32,
-                    viewport.width() as f32,
-                    viewport.height() as f32,
-                    depth[0],
-                    depth[1],
+                    pass.viewport.min.x as f32, pass.viewport.min.y as f32,
+                    pass.viewport.width() as f32, pass.viewport.height() as f32,
+                    0.0, 1.0,
                 );
+                state.viewport_set = true;
             }
             if state.scissor.replace(draw.scissor) != Some(draw.scissor) {
                 native.set_scissor_rect(
@@ -968,90 +985,26 @@ impl RenderDevice {
         self.pass = Some(pass);
         Ok(())
     }
-    fn clear_draw(
-        &mut self,
-        pass: &mut Pass,
+    fn clear_command(
+        pass: &Pass,
         rect: DeviceIntRect,
         color: Option<[f32; 4]>,
-        depth: Option<f32>,
-    ) -> Result<Option<Draw>> {
-        if color.is_none() && depth.is_none() {
-            return Ok(None);
-        }
+        mut depth: Option<f32>,
+    ) -> Result<Option<PassCommand>> {
         if depth.is_some_and(|d| !(0.0..=1.0).contains(&d))
             || (depth.is_some() && pass.depth.is_none())
         {
             return Err("Invalid Vulkan depth clear".into());
         }
-        let Some(scissor) = rect.intersection(&pass.bounds) else {
-            return Ok(None);
-        };
-        let key = (
-            pass.color.format(),
-            pass.depth.is_some(),
-            color.is_some(),
-            depth.is_some(),
-        );
-        let pipeline = if let Some(pipeline) = self.clear_pipelines.get(&key) {
-            pipeline.clone()
-        } else {
-            let pipeline = DrawPipeline::new(
-                &self.owner,
-                select_draw_shader("ps_clear", &[], false)?,
-                key.0,
-                key.1,
-                RenderState {
-                    color_write: key.2,
-                    depth_write: key.3,
-                    depth_test: Some(DepthFunction::Always),
-                    ..Default::default()
-                },
-                wgt::PrimitiveTopology::TriangleList,
-            )
-            .map_err(|e| e.to_string())?;
-            self.clear_pipelines.insert(key, pipeline.clone());
-            pipeline
-        };
-        let full = pass.bounds;
-        let size = full.size();
-        let bindings = match self.clear_bindings.iter().find(|(previous, _)| *previous == size) {
-            Some((_, group)) => group.clone(),
-            None => {
-                let matrix = projection(&Transform3D::ortho(
-                    0., full.width() as f32, 0., full.height() as f32, -1., 1.,
-                ));
-                let uniform = self.owner.create_buffer_with_data(
-                    "WR clear projection", as_bytes(&matrix), wgt::BufferUsages::UNIFORM,
-                ).map_err(|e| e.to_string())?;
-                // All clear pipelines use the same ps_clear bind-group layout.
-                let group = pipeline.create_bindings(Some(uniform), &[], &[], &self.samplers)
-                    .map_err(|e| e.to_string())?;
-                if self.clear_bindings.len() == 8 {
-                    self.clear_bindings.remove(0);
-                }
-                self.clear_bindings.push((size, group.clone()));
-                group
-            }
-        };
-        let c = color.unwrap_or([0.; 4]);
-        let instances = self.instances.append(
-            &self.owner, &mut self.instance_pool,
-            as_bytes(&[0., 0., full.width() as f32, full.height() as f32, c[0], c[1], c[2], c[3]]),
-        )?;
-        let d = depth.unwrap_or(0.);
-        Ok(Some(Draw {
-            pipeline,
-            bindings,
-            tile_textures: None,
-            vertices: self.quad.clone(),
-            instances: Some(instances),
-            indices: Some((self.quad_indices.clone(), wgt::IndexFormat::Uint16)),
-            first: 0,
-            count: 6,
-            instance_count: 1,
-            scissor,
-            viewport: DrawViewport::Clear(d),
-        }))
+        let Some(rect) = rect.intersection(&pass.bounds) else { return Ok(None); };
+        if !pass.started && pass.pending.is_empty()
+            && matches!(pass.descriptor.depth_load, LoadOp::DontCare)
+            && depth == Some(1.0)
+        {
+            depth = None;
+        }
+        Ok((color.is_some() || depth.is_some())
+            .then_some(PassCommand::Clear { rect, color, depth }))
     }
     pub fn clear_target(
         &mut self,
@@ -1064,7 +1017,7 @@ impl RenderDevice {
         }
         let mut pass = self.pass.take().ok_or("No Vulkan render pass is active")?;
         let rect = rect.map(|r| r.cast_unit()).unwrap_or(pass.bounds);
-        if let Some(draw) = self.clear_draw(&mut pass, rect, color, depth)? {
+        if let Some(draw) = Self::clear_command(&pass, rect, color, depth)? {
             pass.pending.push(draw);
         }
         self.pass = Some(pass);
@@ -1249,9 +1202,8 @@ impl RenderDevice {
             count: count as u32,
             instance_count: instances as u32,
             scissor,
-            viewport: DrawViewport::Pass,
         };
-        self.pass.as_mut().unwrap().pending.push(draw);
+        self.pass.as_mut().unwrap().pending.push(draw.into());
         Ok(())
     }
     pub fn upload_texture_region(

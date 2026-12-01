@@ -255,7 +255,7 @@ fn check_streamed_instances(primary_mapping: Option<bool>) {
     drop(changed_projection);
     assert_eq!(native.vertex_arrays.buffers[&instances.id].bytes, [13; 64]);
     assert_eq!(instances.size, 64);
-    let draws = &native.pass.as_ref().unwrap().pending;
+    let draws: Vec<_> = native.pass.as_ref().unwrap().pending.iter().map(PassCommand::draw).collect();
     assert_eq!(draws.len(), 3);
     assert!(Arc::ptr_eq(&draws[0].bindings, &draws[1].bindings));
     assert!(!Arc::ptr_eq(&draws[1].bindings, &draws[2].bindings));
@@ -584,6 +584,7 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
                 .pending
                 .last()
                 .unwrap()
+                .draw()
                 .bindings
                 .clone();
             if matches!(x, 0 | 4 | 6 | 7) {
@@ -646,7 +647,7 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
         1,
         VertexUsageHint::Stream,
     );
-    let retained = Arc::downgrade(&native.pass.as_ref().unwrap().pending.last().unwrap().bindings);
+    let retained = Arc::downgrade(&native.pass.as_ref().unwrap().pending.last().unwrap().draw().bindings);
     let abandoned_page = Arc::downgrade(&native.instances.pages[0].buffer);
     drop(previous);
     drop(initial);
@@ -1279,7 +1280,7 @@ fn native_backend_poll_drives_completion_and_mapping_with_or_without_registry() 
 
 #[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
-fn clear_draws_share_projection_and_stream_distinct_instances() {
+fn native_attachment_clears_do_not_allocate_draw_resources() {
     let owner = Arc::new(device());
     let mut native = RenderDevice::new(owner).unwrap();
     native.begin_frame().unwrap();
@@ -1289,15 +1290,11 @@ fn clear_draws_share_projection_and_stream_distinct_instances() {
         Some(DeviceIntRect::from_size(DeviceIntSize::new(2, 2)).cast_unit())).unwrap();
     native.clear_target(Some([0., 1., 0., 1.]), None,
         Some(DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(2, 0), DeviceIntSize::new(2, 2)).cast_unit())).unwrap();
-    let draws = &native.pass.as_ref().unwrap().pending;
-    assert_eq!(draws.len(), 2);
-    assert!(Arc::ptr_eq(&draws[0].bindings, &draws[1].bindings));
-    let first = draws[0].instances.as_ref().unwrap();
-    let second = draws[1].instances.as_ref().unwrap();
-    if Arc::ptr_eq(&first.buffer, &second.buffer) {
-        assert_ne!(first.offset, second.offset);
-    }
-    assert_eq!(native.clear_bindings.len(), 1);
+    assert_eq!(native.pass.as_ref().unwrap().pending.len(), 2);
+    assert!(native.pass.as_ref().unwrap().pending.iter()
+        .all(|command| matches!(command, PassCommand::Clear { .. })));
+    assert!(native.instances.pages.is_empty());
+    assert!(native.bindings.entries.is_empty());
     native.end_render_pass(StoreOp::Store).unwrap();
     native.end_frame().unwrap();
     let mut wrapped = wr::Device {
@@ -1382,14 +1379,12 @@ fn instance_ranges_remain_disjoint_across_render_passes() {
     let size = DeviceIntSize::new(4, 2);
     native.begin_frame().unwrap();
     native.begin_render_pass(&pass(size)).unwrap();
-    native.clear_target(Some([1., 0., 0., 1.]), None,
-        Some(DeviceIntRect::from_size(DeviceIntSize::new(2, 2)).cast_unit())).unwrap();
+    draw_clear_quad(&mut native, size, [0., 0., 2., 2., 1., 0., 0., 1.]);
     let first = native.instances.pages[0].buffer.clone();
     native.end_render_pass(StoreOp::Store).unwrap();
     native.begin_render_pass(&RenderPassDescriptor { color_load: LoadOp::Load, ..pass(size) }).unwrap();
-    native.clear_target(Some([0., 1., 0., 1.]), None,
-        Some(DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(2, 0), DeviceIntSize::new(2, 2)).cast_unit())).unwrap();
-    let second = native.pass.as_ref().unwrap().pending[0].instances.as_ref().unwrap();
+    draw_clear_quad(&mut native, size, [2., 0., 4., 2., 0., 1., 0., 1.]);
+    let second = native.pass.as_ref().unwrap().pending[0].draw().instances.as_ref().unwrap();
     if primary {
         assert!(Arc::ptr_eq(&first, &second.buffer));
         assert_eq!(second.offset, 32);
@@ -1462,6 +1457,52 @@ fn forward_passes_preserve_discard_initialization_and_bundle_order() {
         assert_eq!(readback.map(&owner, index).unwrap().wait(&owner).unwrap(), pixel.repeat(16));
     }
     GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+fn draw_clear_quad(native: &mut RenderDevice, size: DeviceIntSize, data: [f32; 8]) {
+    let mut program = GpuBackend::create_program(native, "ps_clear", &[]).unwrap();
+    GpuBackend::link_program(native, &mut program, &desc::CLEAR, &[]).unwrap();
+    let vertices = GpuBackend::create_buffer(native, BufferKind::Vertex);
+    let mut instances = GpuBackend::create_buffer(native, BufferKind::Vertex);
+    let array = GpuBackend::create_vertex_array(native, &desc::CLEAR,
+        &vertices, Some(&instances), None, 1);
+    GpuBackend::bind_vertex_array(native, &array);
+    GpuBackend::bind_pipeline(native, &program, &RenderState::default());
+    GpuBackend::set_uniforms(native, &program,
+        &Transform3D::ortho(0., size.width as f32, 0., size.height as f32, -1., 1.));
+    GpuBackend::draw_instanced_batch(native, &mut instances, as_bytes(&data),
+        1, VertexUsageHint::Stream);
+    GpuBackend::delete_vertex_array(native, array);
+    GpuBackend::delete_buffer(native, vertices);
+    GpuBackend::delete_buffer(native, instances);
+    GpuBackend::delete_program(native, program);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn native_attachment_clears_validate_bounds_and_depth() {
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    for depth in [None, Some(0.5)] {
+        let owner = Arc::new(device());
+        let target = Image::new(&owner, 1, 1, wgt::TextureFormat::Rgba8Unorm,
+            TextureFilter::Nearest, true).unwrap();
+        let encoder = owner.create_command_encoder("invalid clear").unwrap();
+        let mut pass = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
+            color_attachments: Cow::Owned(vec![Some(core::command::RenderPassColorAttachment {
+                view: target.levels[0].clone(), depth_slice: None, resolve_target: None,
+                load_op: wgt::LoadOp::Clear(wgt::Color::BLUE), store_op: wgt::StoreOp::Store,
+            })]),
+            ..Default::default()
+        });
+        pass.clear_attachments(
+            depth.is_none().then_some(wgt::Color::RED), depth,
+            core::command::Rect { x: 0, y: 0, w: if depth.is_none() { 2 } else { 1 }, h: 1 },
+        );
+        pass.end();
+        let commands = encoder.finish(&Default::default());
+        assert!(owner.submit(&[commands]).is_err());
+    }
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
 
