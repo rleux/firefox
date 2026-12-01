@@ -12,6 +12,7 @@ use core::{
     num::NonZeroU64,
     ops::Range,
     ptr::NonNull,
+    sync::atomic::AtomicBool,
 };
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -1670,6 +1671,7 @@ pub(crate) enum TextureInner {
     },
     Surface {
         raw: Box<dyn hal::DynSurfaceTexture>,
+        submitted: AtomicBool,
     },
 }
 

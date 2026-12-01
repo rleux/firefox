@@ -629,6 +629,45 @@ fn native_surface_detached_startup_preserves_no_frame_work_and_rejects_changed_d
 
 #[test]
 #[ignore = "Requires native X11, Vulkan presentation and Khronos validation"]
+fn native_surface_present_reuses_draw_submission_but_waits_for_untouched_acquire() {
+    use std::time::Duration;
+
+    let (window, owner, mut surface) = setup();
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    for _ in 0..4 {
+        surface.begin_frame();
+        let image = surface.acquire([64, 48]).unwrap().unwrap();
+        let index = owner
+            .submit(&[clear(&owner, &image, wgt::Color::BLUE)])
+            .unwrap();
+        drop(image);
+        surface.present().unwrap();
+        assert!(matches!(
+            owner.device.poll(wgt::PollType::Wait {
+                submission_index: Some(index + 1),
+                timeout: Some(Duration::ZERO),
+            }),
+            Err(core::device::WaitIdleError::WrongSubmissionIndex(..))
+        ));
+        owner.wait_for(index).unwrap();
+        presented(&window, 0x0000ff);
+
+        surface.begin_frame();
+        drop(surface.acquire([64, 48]).unwrap().unwrap());
+        surface.present().unwrap();
+        // Presentation can reserve unused indices; wait for its actual submission.
+        let presented_index = owner.queue.on_submitted_work_done(Box::new(|| {})).unwrap();
+        assert!(presented_index > index);
+        owner.wait_for(presented_index).unwrap();
+        presented(&window, 0x000000);
+    }
+    drop(surface);
+    drop(owner);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[test]
+#[ignore = "Requires native X11, Vulkan presentation and Khronos validation"]
 fn native_empty_surface_present_includes_core_submission_in_completion() {
     validation_logging();
     let window = Rc::new(unsafe { X11Window::new() });

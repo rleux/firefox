@@ -131,6 +131,11 @@ impl Queue {
         let snatch_guard = self.device.snatchable_lock.read();
         let submission = self.allocate_submission(snatch_guard)?;
         let device = &self.device;
+        let acquired_image_submitted = device.backend() == wgt::Backend::Vulkan
+            && matches!(
+                texture.try_inner(&submission.snatch_guard),
+                Ok(TextureInner::Surface { submitted, .. }) if submitted.load(Ordering::Relaxed)
+            );
 
         // If the texture is uninitialized it needs to be cleared before presenting
         let needs_clear = {
@@ -183,6 +188,11 @@ impl Queue {
                     texture.full_range.clone(),
                     wgt::TextureUses::PRESENT,
                 )
+                // An accepted submission already consumed the acquire semaphore
+                // and signalled the semaphore that presentation can wait on.
+                .filter(|transition| {
+                    !acquired_image_submitted || transition.usage.from != wgt::TextureUses::PRESENT
+                })
                 .collect();
             pending
         };
@@ -2074,12 +2084,18 @@ impl Queue {
         {
             let mut submit_surface_textures =
                 SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(surface_textures.len());
+            let mut submitted = SmallVec::<[_; 2]>::new();
             for texture in surface_textures.values() {
-                let raw = match texture.try_inner(&snatch_guard).ok() {
-                    Some(TextureInner::Surface { raw, .. }) => raw.as_ref(),
+                match texture.try_inner(&snatch_guard) {
+                    Ok(TextureInner::Surface {
+                        raw,
+                        submitted: image_submitted,
+                    }) => {
+                        submit_surface_textures.push(raw.as_ref());
+                        submitted.push(image_submitted);
+                    }
                     _ => unreachable!(),
-                };
-                submit_surface_textures.push(raw);
+                }
             }
 
             unsafe {
@@ -2090,6 +2106,9 @@ impl Queue {
                 )
             }
             .map_err(|e| self.device.handle_hal_error(e))?;
+            for image_submitted in submitted {
+                image_submitted.store(true, Ordering::Relaxed);
+            }
 
             // Submissions must have strictly increasing indices, so we must hold the
             // command index guard until we have submitted, to prevent another submission
