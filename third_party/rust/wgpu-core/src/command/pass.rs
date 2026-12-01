@@ -217,6 +217,7 @@ where
 /// of some differences in handling the two types of passes.
 pub(super) fn flush_bindings_helper(
     state: &mut PassState,
+    texture_init_prepared: bool,
 ) -> Result<(), InvalidOrDestroyedResourceError> {
     let start = state.binder.take_rebind_start_index();
     let entries = state.binder.list_valid_with_start(start);
@@ -246,13 +247,12 @@ pub(super) fn flush_bindings_helper(
                     .store(true, core::sync::atomic::Ordering::Relaxed);
             }
         }
-        for action in bind_group.texture_init_actions.iter() {
-            state.pending_discard_init_fixups.extend(
-                state
-                    .base
-                    .texture_memory_actions
-                    .register_init_action(action, None),
-            );
+        if !texture_init_prepared {
+            for action in bind_group.texture_init_actions.iter() {
+                state.pending_discard_init_fixups.extend(
+                    state.base.texture_memory_actions.register_init_action(action, None),
+                );
+            }
         }
 
         let used_resource = bind_group

@@ -1409,6 +1409,64 @@ fn instance_ranges_remain_disjoint_across_render_passes() {
 
 #[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn forward_passes_preserve_discard_initialization_and_bundle_order() {
+    let owner = Arc::new(device());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut native = RenderDevice::new(owner.clone()).unwrap();
+    let source = Image::new(&owner, 2, 2, wgt::TextureFormat::Rgba8Unorm,
+        TextureFilter::Nearest, true).unwrap();
+    let target = Image::new(&owner, 4, 4, wgt::TextureFormat::Rgba8Unorm,
+        TextureFilter::Nearest, true).unwrap();
+    let rect = DeviceIntRect::from_size(DeviceIntSize::new(2, 2));
+    let target_rect = DeviceIntRect::from_size(DeviceIntSize::new(4, 4));
+    let encoder = native.commands().unwrap();
+    let bundle = owner.device.create_render_bundle_encoder(
+        &core::command::RenderBundleEncoderDescriptor {
+            label: None,
+            color_formats: Cow::Borrowed(&[Some(wgt::TextureFormat::Rgba8Unorm)]),
+            depth_stencil: None,
+            sample_count: 1,
+            multiview: None,
+        },
+    ).finish(&Default::default());
+    let mut readbacks = Vec::new();
+    for (color, store, bundled) in [
+        (wgt::Color::RED, wgt::StoreOp::Discard, false),
+        (wgt::Color::BLUE, wgt::StoreOp::Store, true),
+        (wgt::Color::GREEN, wgt::StoreOp::Store, false),
+    ] {
+        let mut pass = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
+            color_attachments: Cow::Owned(vec![Some(core::command::RenderPassColorAttachment {
+                view: source.levels[0].clone(),
+                depth_slice: None,
+                resolve_target: None,
+                load_op: wgt::LoadOp::Clear(color),
+                store_op: store,
+            })]),
+            ..Default::default()
+        });
+        if bundled {
+            pass.execute_bundles(std::slice::from_ref(&bundle));
+        }
+        pass.end();
+        native.blit_level(source.clone(), 0, target.clone(), 0,
+            rect, target_rect, TextureFilter::Nearest).unwrap();
+        readbacks.push(owner.encode_readback(&encoder, &target.raw, 0,
+            target_rect, Some(ImageFormat::RGBA8)).unwrap());
+    }
+    let commands = native.finish_encoder().unwrap();
+    let index = owner.submit(&[commands]).unwrap();
+    for (readback, pixel) in readbacks.into_iter().zip([
+        [0u8, 0, 0, 0], [0, 0, 255, 255], [0, 255, 0, 255],
+    ]) {
+        assert_eq!(readback.map(&owner, index).unwrap().wait(&owner).unwrap(), pixel.repeat(16));
+    }
+    GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
 fn cropped_feedback_blits_match_distinct_source() {
     let owner = Arc::new(device());
     let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
