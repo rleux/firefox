@@ -237,7 +237,6 @@ impl RenderDevice {
             count: 6,
             instance_count: 1,
             scissor: full,
-            viewport: DrawViewport::Pass,
         };
         let previous = self.pass.take();
         self.pass = Some(Pass {
@@ -254,7 +253,7 @@ impl RenderDevice {
                 color_load: LoadOp::Load,
                 depth_load: LoadOp::Load,
             },
-            pending: vec![draw],
+            pending: vec![draw.into()],
         });
         let result = self.flush_pass(StoreOp::Store);
         self.pass = previous;

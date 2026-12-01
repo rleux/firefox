@@ -40,6 +40,11 @@ pub enum RenderCommand<R: ReferenceType> {
         depth_max: f32,
     },
     SetScissor(Rect<u32>),
+    ClearAttachments {
+        color: Option<Color>,
+        depth: Option<f32>,
+        rect: Rect<u32>,
+    },
 
     /// Set a range of immediates to values stored in [`BasePass::immediates_data`].
     ///
