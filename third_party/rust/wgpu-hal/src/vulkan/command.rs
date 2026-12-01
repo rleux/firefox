@@ -1185,6 +1185,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         Ok(())
     }
+    unsafe fn clear_attachments(
+        &mut self,
+        color: Option<(wgt::Color, wgt::TextureFormat)>,
+        depth: Option<f32>,
+        rect: &crate::Rect<u32>,
+    ) {
+        let mut attachments = ArrayVec::<vk::ClearAttachment, 2>::new();
+        if let Some((color, format)) = color {
+            attachments.push(vk::ClearAttachment::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .color_attachment(0)
+                .clear_value(vk::ClearValue { color: conv::map_clear_color(format, &color) }));
+        }
+        if let Some(depth) = depth {
+            attachments.push(vk::ClearAttachment::default()
+                .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
+                }));
+        }
+        let clear_rect = vk::ClearRect::default()
+            .rect(vk::Rect2D {
+                offset: vk::Offset2D { x: rect.x as i32, y: rect.y as i32 },
+                extent: vk::Extent2D { width: rect.w, height: rect.h },
+            })
+            .base_array_layer(0).layer_count(1);
+        unsafe {
+            self.device.raw.cmd_clear_attachments(self.active, &attachments, &[clear_rect]);
+        }
+    }
+
     unsafe fn end_render_pass(&mut self) {
         self.render_bundle_key = None;
         unsafe {

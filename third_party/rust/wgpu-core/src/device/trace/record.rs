@@ -570,6 +570,7 @@ impl IntoTrace for ArcRenderCommand {
                 depth_max,
             },
             C::SetScissor(rect) => C::SetScissor(rect),
+            C::ClearAttachments { color, depth, rect } => C::ClearAttachments { color, depth, rect },
             C::SetImmediate { offset, data } => C::SetImmediate { offset, data },
             C::Draw {
                 vertex_count,

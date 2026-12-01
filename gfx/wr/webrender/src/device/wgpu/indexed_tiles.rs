@@ -151,8 +151,7 @@ impl RenderDevice {
             count: 6,
             instance_count: u32::try_from(instances.len()).map_err(|e| e.to_string())?,
             scissor,
-            viewport: DrawViewport::Pass,
-        });
+        }.into());
         Ok(())
     }
 }

@@ -140,6 +140,13 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
     unsafe fn set_viewport(&mut self, rect: &Rect<f32>, depth_range: Range<f32>);
     /// Dynamic version of [CommandEncoder::set_scissor_rect]
     unsafe fn set_scissor_rect(&mut self, rect: &Rect<u32>);
+    unsafe fn clear_attachments(
+        &mut self,
+        color: Option<(wgt::Color, wgt::TextureFormat)>,
+        depth: Option<f32>,
+        rect: &Rect<u32>,
+    );
+
     /// Dynamic version of [CommandEncoder::set_stencil_reference]
     unsafe fn set_stencil_reference(&mut self, value: u32);
     /// Dynamic version of [CommandEncoder::set_blend_constants]
@@ -511,6 +518,15 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         unsafe {
             C::set_scissor_rect(self, rect);
         }
+    }
+
+    unsafe fn clear_attachments(
+        &mut self,
+        color: Option<(wgt::Color, wgt::TextureFormat)>,
+        depth: Option<f32>,
+        rect: &Rect<u32>,
+    ) {
+        unsafe { C::clear_attachments(self, color, depth, rect) };
     }
 
     unsafe fn set_stencil_reference(&mut self, value: u32) {

@@ -861,8 +861,6 @@ impl wr::GpuBackend for RenderDevice {
         self.textures.set_output(None);
         self.surface.take();
         self.blit_pipelines.clear();
-        self.clear_pipelines.clear();
-        self.clear_bindings.clear();
         self.programs.unbind();
         self.vertex_arrays.unbind();
         self.textures.reset_bindings();

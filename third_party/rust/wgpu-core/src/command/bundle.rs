@@ -558,7 +558,8 @@ impl RenderBundleEncoder {
                 | RenderCommand::SetBlendConstant(_)
                 | RenderCommand::SetStencilReference(_)
                 | RenderCommand::SetViewport { .. }
-                | RenderCommand::SetScissor(_) => unreachable!("not supported by a render bundle"),
+                | RenderCommand::SetScissor(_)
+                | RenderCommand::ClearAttachments { .. } => unreachable!("not supported by a render bundle"),
             }
         }
 
@@ -1930,7 +1931,8 @@ impl RenderBundle {
                 | Cmd::SetBlendConstant(_)
                 | Cmd::SetStencilReference(_)
                 | Cmd::SetViewport { .. }
-                | Cmd::SetScissor(_) => unreachable!(),
+                | Cmd::SetScissor(_)
+                | Cmd::ClearAttachments { .. } => unreachable!(),
             }
         }
 

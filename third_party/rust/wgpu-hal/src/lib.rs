@@ -1779,6 +1779,19 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     );
     unsafe fn set_viewport(&mut self, rect: &Rect<f32>, depth_range: Range<f32>);
     unsafe fn set_scissor_rect(&mut self, rect: &Rect<u32>);
+    /// Clear color attachment zero and/or depth without changing draw state.
+    /// Caller must use a non-multiview Vulkan pass, at least one writable attachment,
+    /// its actual color format, and a nonempty in-bounds rectangle.
+    unsafe fn clear_attachments(
+        &mut self,
+        color: Option<(wgt::Color, wgt::TextureFormat)>,
+        depth: Option<f32>,
+        rect: &Rect<u32>,
+    ) {
+        let _ = (color, depth, rect);
+        unimplemented!("Native attachment clears are only implemented for Vulkan")
+    }
+
     unsafe fn set_stencil_reference(&mut self, value: u32);
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]);
 

@@ -223,8 +223,12 @@ impl crate::Attachment<'_, super::TextureView> {
 
 impl crate::ColorAttachment<'_, super::TextureView> {
     pub(super) unsafe fn make_vk_clear_color(&self) -> vk::ClearColorValue {
-        let cv = &self.clear_value;
-        match self.target.view.format.sample_type(None, None).unwrap() {
+        map_clear_color(self.target.view.format, &self.clear_value)
+    }
+}
+
+pub(super) fn map_clear_color(format: wgt::TextureFormat, cv: &wgt::Color) -> vk::ClearColorValue {
+        match format.sample_type(None, None).unwrap() {
             wgt::TextureSampleType::Float { .. } => vk::ClearColorValue {
                 float32: [cv.r as f32, cv.g as f32, cv.b as f32, cv.a as f32],
             },
@@ -236,8 +240,8 @@ impl crate::ColorAttachment<'_, super::TextureView> {
             },
             wgt::TextureSampleType::Depth => unreachable!(),
         }
-    }
 }
+
 
 pub fn derive_image_layout(usage: wgt::TextureUses, format: wgt::TextureFormat) -> vk::ImageLayout {
     let is_color = !format.is_depth_stencil_format();
