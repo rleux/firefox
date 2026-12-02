@@ -140,7 +140,7 @@ impl RenderDevice {
             }
         };
         let slice = self.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
-        pass.pending.push(Draw {
+        self.record_draw(Draw {
             pipeline,
             bindings: projection_group,
             tile_textures: Some(bindings),
@@ -151,7 +151,6 @@ impl RenderDevice {
             count: 6,
             instance_count: u32::try_from(instances.len()).map_err(|e| e.to_string())?,
             scissor,
-        }.into());
-        Ok(())
+        })
     }
 }
