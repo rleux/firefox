@@ -766,6 +766,7 @@ pub(super) fn encode_ray_tracing_pass(
                     num_dynamic_offsets,
                     bind_group,
                     false,
+                    false,
                 )
                 .map_pass_err(scope)?;
             }

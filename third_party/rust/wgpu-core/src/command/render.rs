@@ -1758,6 +1758,7 @@ impl RenderPassInfo {
 
         if let Some(scope) = prepared_scope {
             for attachment in &render_attachments {
+                attachment.texture.check_usage(TextureUsages::RENDER_ATTACHMENT)?;
                 unsafe {
                     scope.textures.merge_single(
                         &attachment.texture,
@@ -1828,12 +1829,14 @@ impl RenderPassInfo {
         snatch_guard: &SnatchGuard,
         scope: &mut UsageScope<'_>,
         instance_flags: InstanceFlags,
+        resources_prepared: bool,
     ) -> Result<(), RenderPassErrorInner> {
         profiling::scope!("RenderPassInfo::finish");
         unsafe {
             raw.end_render_pass();
         }
 
+        if !resources_prepared {
         for ra in self.render_attachments {
             let texture = &ra.texture;
             texture.check_usage(TextureUsages::RENDER_ATTACHMENT)?;
@@ -1844,6 +1847,7 @@ impl RenderPassInfo {
                     .textures
                     .merge_single(texture, Some(ra.selector.clone()), ra.usage)?
             };
+        }
         }
 
         // If one aspect of a combined depth/stencil format was discarded, we
@@ -2308,51 +2312,46 @@ pub(super) fn encode_render_pass(
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
     // Direct passes can establish their resource scope before native recording.
-    let forward = device.backend() == wgt::Backend::Vulkan
+    let candidate = device.backend() == wgt::Backend::Vulkan
         && timestamp_writes.is_none()
         && occlusion_query_set.is_none()
         && multiview_mask.is_none()
         && color_attachments.iter().flatten().all(|a| a.resolve_target.is_none())
         && depth_stencil_attachment.as_ref().is_none_or(|a| {
             !a.view.parent.desc.format.has_stencil_aspect()
-        })
-        && base.commands.iter().all(|command| matches!(command,
-            ArcRenderCommand::SetBindGroup { .. }
-            | ArcRenderCommand::SetPipeline(_)
-            | ArcRenderCommand::SetIndexBuffer { .. }
-            | ArcRenderCommand::SetVertexBuffer { .. }
-            | ArcRenderCommand::SetBlendConstant(_)
-            | ArcRenderCommand::SetStencilReference(_)
-            | ArcRenderCommand::SetViewport { .. }
-            | ArcRenderCommand::SetScissor(_)
-            | ArcRenderCommand::ClearAttachments { .. }
-            | ArcRenderCommand::SetImmediate { .. }
-            | ArcRenderCommand::Draw { .. }
-            | ArcRenderCommand::DrawIndexed { .. }
-            | ArcRenderCommand::PushDebugGroup { .. }
-            | ArcRenderCommand::PopDebugGroup
-            | ArcRenderCommand::InsertDebugMarker { .. }
-        ));
+        });
 
     let indices = &device.tracker_indices;
     parent_state.tracker.buffers.set_size(indices.buffers.size());
     parent_state.tracker.textures.set_size(indices.textures.size());
 
-    let mut prepared_scope = forward.then(|| device.new_usage_scope());
-    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
-    if let Some(scope) = prepared_scope.as_mut() {
-        let prepare = (|| -> Result<(), RenderPassErrorInner> {
-            for command in &base.commands {
+    let mut prepared_scope = if candidate {
+        (|| -> Result<Option<UsageScope<'_>>, RenderPassErrorInner> {
+            let mut scope = device.new_usage_scope();
+            let mut bound = [None; hal::MAX_BIND_GROUPS];
+            let mut layout: Option<&Arc<crate::binding_model::PipelineLayout>> = None;
+            let mut dirty = false;
+            for (position, command) in base.commands.iter().enumerate() {
                 match command {
-                    ArcRenderCommand::SetBindGroup { bind_group: Some(group), .. } => {
-                        group.same_device(device)?;
-                        group.try_raw(parent_state.snatch_guard)?;
-                        unsafe { scope.merge_bind_group(&group.used)?; }
-                        for action in &group.texture_init_actions {
-                            pending_discard_init_fixups.extend(
-                                parent_state.texture_memory_actions.register_init_action(action, None),
-                            );
+                    ArcRenderCommand::SetBindGroup { index, bind_group, .. } => {
+                        if let Some(slot) = bound.get_mut(*index as usize) {
+                            *slot = bind_group.as_ref().map(|g| Arc::as_ptr(g) as usize);
                         }
+                        if let Some(group) = bind_group {
+                            let key = Arc::as_ptr(group) as usize;
+                            if !scope.prepared_groups.contains_key(&key) {
+                                group.same_device(device)?;
+                                group.try_raw(parent_state.snatch_guard)?;
+                                unsafe { scope.merge_bind_group(&group.used)?; }
+                                scope.prepared_groups.insert(key, (position, false));
+                            }
+                        }
+                        dirty = true;
+                    }
+                    ArcRenderCommand::SetPipeline(pipeline) => {
+                        let next = pipeline.layout()?;
+                        dirty |= layout.is_none_or(|old| !Arc::ptr_eq(old, next));
+                        layout = Some(next);
                     }
                     ArcRenderCommand::SetIndexBuffer { buffer, .. } => {
                         buffer.same_device(device)?;
@@ -2366,12 +2365,52 @@ pub(super) fn encode_render_pass(
                         buffer.try_raw(parent_state.snatch_guard)?;
                         scope.buffers.merge_single(buffer, wgt::BufferUses::VERTEX)?;
                     }
-                    _ => {}
+                    ArcRenderCommand::Draw { .. } | ArcRenderCommand::DrawIndexed { .. } => {
+                        if dirty {
+                            if let Some(layout) = layout {
+                                for (slot, expected) in bound.iter().zip(&layout.bind_group_layouts) {
+                                    if expected.is_some() {
+                                        if let Some(key) = slot {
+                                            scope.prepared_groups.get_mut(key).unwrap().1 = true;
+                                        }
+                                    }
+                                }
+                            }
+                            dirty = false;
+                        }
+                    }
+                    ArcRenderCommand::SetVertexBuffer { buffer: None, .. }
+                    | ArcRenderCommand::SetBlendConstant(_)
+                    | ArcRenderCommand::SetStencilReference(_)
+                    | ArcRenderCommand::SetViewport { .. }
+                    | ArcRenderCommand::SetScissor(_)
+                    | ArcRenderCommand::ClearAttachments { .. }
+                    | ArcRenderCommand::SetImmediate { .. }
+                    | ArcRenderCommand::PushDebugGroup { .. }
+                    | ArcRenderCommand::PopDebugGroup
+                    | ArcRenderCommand::InsertDebugMarker { .. } => {}
+                    _ => return Ok(None),
                 }
             }
-            Ok(())
-        })();
-        prepare.map_pass_err(pass_scope)?;
+            Ok(Some(scope))
+        })().map_pass_err(pass_scope)?
+    } else {
+        None
+    };
+    let forward = prepared_scope.is_some();
+    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
+    if let Some(scope) = &prepared_scope {
+        for &(position, used) in scope.prepared_groups.values() {
+            if used {
+                if let ArcRenderCommand::SetBindGroup { bind_group: Some(group), .. } = &base.commands[position] {
+                    for action in &group.texture_init_actions {
+                        pending_discard_init_fixups.extend(
+                            parent_state.texture_memory_actions.register_init_action(action, None),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     let raw_encoder = if forward {
@@ -2466,6 +2505,7 @@ pub(super) fn encode_render_pass(
                         num_dynamic_offsets,
                         bind_group,
                         !forward,
+                        forward,
                     )
                     .map_pass_err(scope)?;
                 }
@@ -2761,6 +2801,7 @@ pub(super) fn encode_render_pass(
                 state.pass.base.snatch_guard,
                 &mut state.pass.scope,
                 device.instance_flags,
+                forward,
             )
             .map_pass_err(pass_scope)?;
 
@@ -2919,7 +2960,9 @@ fn set_index_buffer(
         state.pass.scope.buffers.merge_single(&buffer, wgt::BufferUses::INDEX)?;
     }
 
-    buffer.check_usage(BufferUsages::INDEX)?;
+    if !state.resources_prepared {
+        buffer.check_usage(BufferUsages::INDEX)?;
+    }
 
     if !offset.is_multiple_of(u64::from(index_format.byte_size())) {
         return Err(RenderCommandError::UnalignedIndexBuffer {
@@ -2987,7 +3030,9 @@ fn set_vertex_buffer(
         if !state.resources_prepared {
             buffer.same_device(device)?;
         }
-        buffer.check_usage(BufferUsages::VERTEX)?;
+        if !state.resources_prepared {
+            buffer.check_usage(BufferUsages::VERTEX)?;
+        }
 
         if !offset.is_multiple_of(wgt::VERTEX_ALIGNMENT) {
             return Err(RenderCommandError::UnalignedVertexBuffer { slot, offset }.into());

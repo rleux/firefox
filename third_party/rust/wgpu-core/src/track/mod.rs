@@ -515,7 +515,7 @@ impl RenderBundleScope {
 /// A pool for storing the memory used by [`UsageScope`]s. We take and store this memory when the
 /// scope is dropped to avoid reallocating. The memory required only grows and allocation cost is
 /// significant when a large number of resources have been used.
-pub(crate) type UsageScopePool = Mutex<Vec<(BufferUsageScope, TextureUsageScope)>>;
+pub(crate) type UsageScopePool = Mutex<Vec<(BufferUsageScope, TextureUsageScope, crate::FastHashMap<usize, (usize, bool)>)>>;
 
 /// A usage scope tracker. Only needs to store stateful resources as stateless
 /// resources cannot possibly have a usage conflict.
@@ -524,6 +524,7 @@ pub(crate) struct UsageScope<'a> {
     pub pool: &'a UsageScopePool,
     pub buffers: BufferUsageScope,
     pub textures: TextureUsageScope,
+    pub prepared_groups: crate::FastHashMap<usize, (usize, bool)>,
 }
 
 impl<'a> Drop for UsageScope<'a> {
@@ -531,9 +532,11 @@ impl<'a> Drop for UsageScope<'a> {
         // clear vecs and push into pool
         self.buffers.clear();
         self.textures.clear();
+        self.prepared_groups.clear();
         self.pool
             .lock()
-            .push((mem::take(&mut self.buffers), mem::take(&mut self.textures)));
+            .push((mem::take(&mut self.buffers), mem::take(&mut self.textures),
+                   mem::take(&mut self.prepared_groups)));
     }
 }
 
@@ -550,6 +553,7 @@ impl UsageScope<'static> {
             pool,
             buffers: pooled.0,
             textures: pooled.1,
+            prepared_groups: pooled.2,
         };
 
         scope.buffers.set_size(tracker_indices.buffers.size());
