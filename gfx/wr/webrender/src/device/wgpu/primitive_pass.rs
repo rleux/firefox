@@ -170,10 +170,9 @@ impl RenderDevice {
             let bindings = self.bindings.get(pipeline, projection, &textures,
                 &self.samplers, self.frame.0)?;
             drop(textures);
-            let pass = self.pass.as_mut().unwrap();
             for instances in batch.instances.chunks(inputs.max_instances) {
                 let data = self.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
-                pass.pending.push(Draw {
+                self.record_draw(Draw {
                     pipeline: pipeline.clone(),
                     bindings: bindings.clone(),
                     tile_textures: None,
@@ -184,7 +183,7 @@ impl RenderDevice {
                     count: 6,
                     instance_count: u32::try_from(instances.len()).map_err(|e| e.to_string())?,
                     scissor,
-                }.into());
+                })?;
             }
             Ok(())
         })
