@@ -120,7 +120,7 @@ impl wr::GpuBackend for RenderDevice {
 
     #[cfg(test)]
     fn wgpu_test_fail_submit(&mut self) {
-        let encoder = self.commands().unwrap();
+        let encoder = Self::commands(&self.owner, &mut self.encoder).unwrap();
         drop(encoder.finish(&wgt::CommandBufferDescriptor::default()));
     }
     #[cfg(test)]
@@ -175,7 +175,7 @@ impl wr::GpuBackend for RenderDevice {
         }
         Ok(Some(wr::GpuSubmissionStatus {
             submitted: self.submitted,
-            completed: self.completed.load(Ordering::Acquire),
+            completed: self.completed_submission(),
         }))
     }
     fn set_surface_paused(&mut self, paused: bool) -> Result<(), String> {
@@ -389,10 +389,11 @@ impl wr::GpuBackend for RenderDevice {
         });
     }
     fn delete_texture(&mut self, mut texture: wr::Texture) {
-        let flushed = self.flush_mipmaps();
-        self.record_result(flushed);
         self.tiles.forget(texture.id);
         if let Ok(image) = self.textures.borrow_image(&texture) {
+            // Recorded draws already prepared their mipmaps. An upload with no
+            // subsequent reader can be discarded without generating its chain.
+            self.pending_mipmaps.retain(|pending| !Arc::ptr_eq(&pending.raw, &image.raw));
             self.bindings.forget_view(&image.sampled);
             for view in &image.levels {
                 self.bindings.forget_view(view);
@@ -626,7 +627,7 @@ impl wr::GpuBackend for RenderDevice {
     fn poll_fence(&self, fence: &wr::Fence) -> wr::FenceStatus {
         if self.owner.poll().is_err() || self.failure.get().is_some() {
             wr::FenceStatus::Error
-        } else if fence.0 as u64 <= self.completed.load(Ordering::Acquire) {
+        } else if fence.0 as u64 <= self.completed_submission() {
             wr::FenceStatus::Signaled
         } else {
             wr::FenceStatus::Pending
@@ -834,6 +835,7 @@ impl wr::GpuBackend for RenderDevice {
         self.bindings = BindingCache::default();
         self.projections = ProjectionCache::default();
         self.pending_mipmaps.clear();
+        self.copy_scratch = None;
         self.tiles = TileCache::default();
         self.primitives = PrimitivePipelines::default();
         self.skipped_pass = false;

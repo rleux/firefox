@@ -472,10 +472,10 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
         false,
     )
     .unwrap();
-    let encoder = native.commands().unwrap();
+    let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
     owner
         .upload_texture(
-            &encoder,
+            encoder,
             &source.raw,
             0,
             bounds(&source),
@@ -518,10 +518,10 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
                 )
                 .unwrap();
                 native.flush_pass(StoreOp::Store).unwrap();
-                let encoder = native.commands().unwrap();
+                let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
                 owner
                     .upload_texture(
-                        &encoder,
+                        encoder,
                         &image.raw,
                         0,
                         bounds(&image),
@@ -600,10 +600,10 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
             }
         }
         native.end_render_pass(StoreOp::Store).unwrap();
-        let encoder = native.commands().unwrap();
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
         let readback = owner
             .encode_readback(
-                &encoder,
+                encoder,
                 &native.textures.output().unwrap().raw,
                 0,
                 DeviceIntRect::from_size(size),
@@ -811,10 +811,10 @@ fn native_backend_generates_mips_and_uses_scratch_for_attachment_feedback() {
     let image = native.textures.image(&texture).unwrap();
     let read = |native: &mut RenderDevice, level, width| {
         native.flush_pass(StoreOp::Store).unwrap();
-        let encoder = native.commands().unwrap();
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
         let readback = owner
             .encode_readback(
-                &encoder,
+                encoder,
                 &image.raw,
                 level,
                 DeviceIntRect::from_size(DeviceIntSize::new(width, width)),
@@ -1093,8 +1093,9 @@ fn native_backend_completion_publication_survives_concurrent_core_polling() {
     let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !stop.load(Ordering::Acquire) {
-                owner.poll().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                owner.device.poll(wgt::PollType::Poll).unwrap();
                 std::thread::yield_now();
             }
         });
@@ -1105,14 +1106,14 @@ fn native_backend_completion_publication_survives_concurrent_core_polling() {
         }
         owner.wait_for(last).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while backend.completed.load(Ordering::Acquire) < last
+        while backend.completed_submission() < last
             && std::time::Instant::now() < deadline
         {
             owner.poll().unwrap();
             std::thread::yield_now();
         }
         stop.store(true, Ordering::Release);
-        assert!(backend.completed.load(Ordering::Acquire) >= last);
+        assert!(backend.completed_submission() >= last);
     });
     backend.deinit();
     assert!(backend.failure().is_none());
@@ -1236,8 +1237,7 @@ fn native_backend_poll_drives_completion_and_mapping_with_or_without_registry() 
             })
             .unwrap();
         backend.begin_frame().unwrap();
-        backend
-            .commands()
+        RenderDevice::commands(&backend.owner, &mut backend.encoder)
             .unwrap()
             .clear_buffer(buffer.clone(), 0, Some(4));
         let last = backend.end_frame().unwrap();
@@ -1265,7 +1265,7 @@ fn native_backend_poll_drives_completion_and_mapping_with_or_without_registry() 
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert!(backend.completed.load(Ordering::Acquire) >= last);
+        assert!(backend.completed_submission() >= last);
         assert!(backend.in_flight.is_empty());
         assert_eq!(
             buffer.get_mapped_range(0, Some(4)).unwrap().read_slice(),
@@ -1414,7 +1414,6 @@ fn forward_passes_preserve_discard_initialization_and_bundle_order() {
         TextureFilter::Nearest, true).unwrap();
     let rect = DeviceIntRect::from_size(DeviceIntSize::new(2, 2));
     let target_rect = DeviceIntRect::from_size(DeviceIntSize::new(4, 4));
-    let encoder = native.commands().unwrap();
     let bundle = owner.device.create_render_bundle_encoder(
         &core::command::RenderBundleEncoderDescriptor {
             label: None,
@@ -1430,6 +1429,7 @@ fn forward_passes_preserve_discard_initialization_and_bundle_order() {
         (wgt::Color::BLUE, wgt::StoreOp::Store, true),
         (wgt::Color::GREEN, wgt::StoreOp::Store, false),
     ] {
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
         let mut pass = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
             color_attachments: Cow::Owned(vec![Some(core::command::RenderPassColorAttachment {
                 view: source.levels[0].clone(),
@@ -1446,7 +1446,8 @@ fn forward_passes_preserve_discard_initialization_and_bundle_order() {
         pass.end();
         native.blit_level(source.clone(), 0, target.clone(), 0,
             rect, target_rect, TextureFilter::Nearest).unwrap();
-        readbacks.push(owner.encode_readback(&encoder, &target.raw, 0,
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
+        readbacks.push(owner.encode_readback(encoder, &target.raw, 0,
             target_rect, Some(ImageFormat::RGBA8)).unwrap());
     }
     let commands = native.finish_encoder().unwrap();
@@ -1527,17 +1528,18 @@ fn cropped_feedback_blits_match_distinct_source() {
     ].iter().copied().enumerate() {
         let images: Vec<_> = (0..3).map(|_| Image::new(&owner, 8, 6,
             wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, true).unwrap()).collect();
-        let encoder = native.commands().unwrap();
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
         for image in &images {
-            owner.upload_texture(&encoder, &image.raw, 0, full, &bytes, None, 0, None).unwrap();
+            owner.upload_texture(encoder, &image.raw, 0, full, &bytes, None, 0, None).unwrap();
         }
         native.blit_level(images[0].clone(), 0, images[1].clone(), 0, src, dst, filter).unwrap();
         native.blit_level(images[2].clone(), 0, images[2].clone(), 0, src, dst, filter).unwrap();
         if index < 2 {
             assert!(native.instances.pages.is_empty(), "copy-only blit allocated draw instances");
         }
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
         let readbacks: Vec<_> = images[1..].iter().map(|image|
-            owner.encode_readback(&encoder, &image.raw, 0, full, Some(ImageFormat::RGBA8)).unwrap()
+            owner.encode_readback(encoder, &image.raw, 0, full, Some(ImageFormat::RGBA8)).unwrap()
         ).collect();
         let submitted = native.submit().unwrap();
         let pixels: Vec<_> = readbacks.into_iter().map(|readback|
@@ -1570,12 +1572,13 @@ fn equal_size_blit_falls_back_when_target_has_no_copy_usage() {
         view_formats: vec![],
     }).unwrap());
     let rect = DeviceIntRect::from_size(DeviceIntSize::new(2, 2));
-    let encoder = native.commands().unwrap();
-    owner.upload_texture(&encoder, &source.raw, 0, rect,
+    let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
+    owner.upload_texture(encoder, &source.raw, 0, rect,
         &[255, 0, 0, 255].repeat(4), None, 0, None).unwrap();
     native.blit_level(source, 0, target.clone(), 0, rect, rect, TextureFilter::Nearest).unwrap();
     assert!(!native.instances.pages.is_empty());
-    let readback = owner.encode_readback(&encoder, &target.raw, 0, rect, Some(ImageFormat::RGBA8)).unwrap();
+    let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
+    let readback = owner.encode_readback(encoder, &target.raw, 0, rect, Some(ImageFormat::RGBA8)).unwrap();
     let submitted = native.end_frame().unwrap();
     assert_eq!(readback.map(&owner, submitted).unwrap().wait(&owner).unwrap(),
         [255u8, 0, 0, 255].repeat(4));
@@ -1596,11 +1599,12 @@ fn pooled_texture_uploads_preserve_copy_order_and_reuse() {
     let mut previous = None;
     let mut previous_ready = None;
     for _ in 0..3 {
-        let encoder = native.commands().unwrap();
-        owner.upload_texture_pooled(&encoder, &source.raw, 0, rect,
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
+        owner.upload_texture_pooled(encoder, &source.raw, 0, rect,
             &[255, 0, 0, 255].repeat(4), None, 0, None, Some(&mut native.texture_uploads)).unwrap();
         native.blit_level(source.clone(), 0, target.clone(), 0, rect, rect, TextureFilter::Nearest).unwrap();
-        owner.upload_texture_pooled(&encoder, &source.raw, 0, rect,
+        let encoder = RenderDevice::commands(&native.owner, &mut native.encoder).unwrap();
+        owner.upload_texture_pooled(encoder, &source.raw, 0, rect,
             &[0, 255, 0, 255].repeat(4), None, 0, None, Some(&mut native.texture_uploads)).unwrap();
         assert_eq!(native.texture_uploads.arena.pages.len(), 1);
         let page = native.texture_uploads.arena.pages[0].buffer.clone();
@@ -1609,8 +1613,8 @@ fn pooled_texture_uploads_preserve_copy_order_and_reuse() {
         let ready = native.texture_uploads.arena.pages[0].ready.as_ref().unwrap().clone();
         if let Some(previous) = &previous_ready { assert!(Arc::ptr_eq(previous, &ready)); }
         previous_ready = Some(ready);
-        let old = owner.encode_readback(&encoder, &target.raw, 0, rect, None).unwrap();
-        let new = owner.encode_readback(&encoder, &source.raw, 0, rect, None).unwrap();
+        let old = owner.encode_readback(encoder, &target.raw, 0, rect, None).unwrap();
+        let new = owner.encode_readback(encoder, &source.raw, 0, rect, None).unwrap();
         let index = native.submit().unwrap();
         assert_eq!(old.map(&owner, index).unwrap().wait(&owner).unwrap(), [255, 0, 0, 255].repeat(4));
         assert_eq!(new.map(&owner, index).unwrap().wait(&owner).unwrap(), [0, 255, 0, 255].repeat(4));
@@ -1623,4 +1627,78 @@ fn pooled_texture_uploads_preserve_copy_order_and_reuse() {
     }
     GpuBackend::deinit(&mut native);
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn framebuffer_reuse_survives_attachment_replacement() {
+    let owner = Arc::new(device());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let stable = Image::new(&owner, 4, 4, wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, true).unwrap();
+    for i in 0..32 {
+        let image = if i % 4 == 0 {
+            Image::new(&owner, 2 + i % 3, 3, wgt::TextureFormat::Rgba8Unorm, TextureFilter::Nearest, true).unwrap()
+        } else { stable.clone() };
+        let encoder = owner.create_command_encoder("framebuffer reuse").unwrap();
+        let color = if i % 2 == 0 { wgt::Color::RED } else { wgt::Color::GREEN };
+        let attachments = [Some(core::command::RenderPassColorAttachment {
+            view: image.levels[0].clone(), depth_slice: None, resolve_target: None,
+            load_op: wgt::LoadOp::Clear(color), store_op: wgt::StoreOp::Store,
+        })];
+        encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
+            color_attachments: Cow::Borrowed(&attachments), ..Default::default()
+        }).end();
+        let rect = bounds(&image);
+        let readback = owner.encode_readback(&encoder, &image.raw, 0, rect, None).unwrap();
+        let index = owner.submit(&[encoder.finish(&Default::default())]).unwrap();
+        let expected = if i % 2 == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+        assert_eq!(readback.map(&owner, index).unwrap().wait(&owner).unwrap(),
+            expected.repeat((rect.width() * rect.height()) as usize));
+    }
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and Khronos validation"]
+fn native_backend_completion_tracks_writes_flushed_during_registration() {
+    let owner = Arc::new(device());
+    let mut backend = RenderDevice::new(owner.clone()).unwrap();
+    let buffer = owner
+        .create_buffer(&core::resource::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgt::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let submission = owner.submit(&[]).unwrap();
+    owner.queue.write_buffer(buffer, 0, &[1, 2, 3, 4]);
+    let tail = backend.track_submission(submission).unwrap();
+    assert!(tail > submission);
+    assert_eq!(backend.submitted, tail);
+    owner.wait_for(tail).unwrap();
+    assert_eq!(backend.completed_submission(), tail);
+    backend.poll().unwrap();
+    assert!(backend.in_flight.is_empty());
+    assert_eq!(backend.completed_submission(), tail);
+    backend.deinit();
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn copy_scratch_reuse_is_bounded_and_format_specific() {
+    let owner = Arc::new(device());
+    let mut native = RenderDevice::new(owner).unwrap();
+    let size = wgt::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+    let rgba = native.copy_scratch(size, wgt::TextureFormat::Rgba8Unorm).unwrap();
+    let small = native.copy_scratch(wgt::Extent3d { width: 32, ..size }, wgt::TextureFormat::Rgba8Unorm).unwrap();
+    assert!(Arc::ptr_eq(&rgba, &small));
+    let bgra = native.copy_scratch(size, wgt::TextureFormat::Bgra8Unorm).unwrap();
+    assert!(!Arc::ptr_eq(&rgba, &bgra));
+    let large = native.copy_scratch(wgt::Extent3d { width: 4096, height: 2048, ..size },
+        wgt::TextureFormat::Rgba8Unorm).unwrap();
+    assert!(native.copy_scratch.is_none());
+    drop(large);
+    GpuBackend::deinit(&mut native);
 }

@@ -117,7 +117,7 @@ impl PrimitivePass<'_> {
             .map(|b| (b, false))
             .chain(alpha.iter().map(|b| (b, true)));
         for (batch, alpha) in ordered {
-            if should_skip_batch(&batch.key.kind, self.flags) {
+            if batch.instances.is_empty() || should_skip_batch(&batch.key.kind, self.flags) {
                 continue;
             }
             let features = if alpha {

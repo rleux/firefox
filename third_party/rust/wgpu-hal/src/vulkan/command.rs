@@ -254,7 +254,10 @@ impl super::CommandEncoder {
         key: super::FramebufferKey,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
         Ok(match self.framebuffers.entry(key) {
-            Entry::Occupied(e) => *e.get(),
+            Entry::Occupied(mut e) => {
+                e.get_mut().1 = true;
+                e.get().0
+            },
             Entry::Vacant(e) => {
                 let super::FramebufferKey {
                     raw_pass,
@@ -271,7 +274,7 @@ impl super::CommandEncoder {
                     .attachments(attachment_views);
 
                 let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
-                *e.insert(raw)
+                e.insert((raw, true)).0
             }
         })
     }
@@ -387,10 +390,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Delete framebuffers from the framebuffer cache
-        for (_, framebuffer) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
-        }
+        // Keep the last recording's working set. Attachment identities in the key
+        // prevent reuse after view destruction, even if Vulkan recycles a handle.
+        // reset_all is called only after these command buffers have completed.
+        self.framebuffers.retain(|_, (framebuffer, used)| {
+            if std::mem::replace(used, false) {
+                true
+            } else {
+                unsafe { self.device.raw.destroy_framebuffer(*framebuffer, None) };
+                false
+            }
+        });
         let _ = unsafe {
             self.device
                 .raw

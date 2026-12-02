@@ -365,6 +365,11 @@ struct Pass {
     pending: Vec<PassCommand>,
 }
 
+struct InFlightSubmission {
+    submission: core::SubmissionIndex,
+    tail: core::SubmissionIndex,
+}
+
 pub(in crate::device) struct RenderDevice {
     pub owner: Arc<Device>,
     properties: RendererProperties,
@@ -386,6 +391,7 @@ pub(in crate::device) struct RenderDevice {
     bindings: BindingCache,
     projections: ProjectionCache,
     pending_mipmaps: Vec<Arc<Image>>,
+    copy_scratch: Option<Arc<core::resource::Texture>>,
     blit_pipelines: crate::internal_types::FastHashMap<wgt::TextureFormat, Arc<DrawPipeline>>,
     quad: Arc<core::resource::Buffer>,
     quad_indices: Arc<core::resource::Buffer>,
@@ -397,8 +403,9 @@ pub(in crate::device) struct RenderDevice {
     capture_pending: bool,
     capture_this_frame: bool,
     pub(super) submitted: core::SubmissionIndex,
-    pub(super) completed: Arc<AtomicU64>,
-    in_flight: VecDeque<core::SubmissionIndex>,
+    completed: core::SubmissionIndex,
+    last_callback_submission: Arc<AtomicU64>,
+    in_flight: VecDeque<InFlightSubmission>,
     failure: OnceCell<String>,
     out_of_memory: Cell<bool>,
 }
@@ -473,6 +480,7 @@ impl RenderDevice {
             bindings: BindingCache::default(),
             projections: ProjectionCache::default(),
             pending_mipmaps: Vec::new(),
+            copy_scratch: None,
             blit_pipelines: Default::default(),
             quad,
             quad_indices,
@@ -484,17 +492,18 @@ impl RenderDevice {
             capture_pending: false,
             capture_this_frame: false,
             submitted: 0,
-            completed: Arc::new(AtomicU64::new(0)),
+            completed: 0,
+            last_callback_submission: Arc::new(AtomicU64::new(0)),
             in_flight: VecDeque::new(),
             failure: OnceCell::new(),
             out_of_memory: Cell::new(false),
             owner,
         };
-        let encoder = result.commands()?;
+        let encoder = Self::commands(&result.owner, &mut result.encoder)?;
         result
             .owner
             .upload_texture(
-                &encoder,
+                encoder,
                 &result.fallback.raw,
                 0,
                 bounds(&result.fallback),
@@ -533,6 +542,7 @@ impl RenderDevice {
                 self.bindings = BindingCache::default();
                 self.projections = ProjectionCache::default();
                 self.pending_mipmaps.clear();
+                self.copy_scratch = None;
                 self.tiles = TileCache::default();
                 self.primitives = PrimitivePipelines::default();
                 self.ordered_commands.clear();
@@ -576,18 +586,21 @@ impl RenderDevice {
         }
         let index = self.submit()?;
         self.owner.wait_for(index).map_err(|e| e.to_string())?;
-        self.completed.fetch_max(index, Ordering::Release);
+        self.completed = self.completed.max(index);
         self.poll()
     }
-    fn commands(&mut self) -> Result<Arc<core::command::CommandEncoder>> {
-        if self.encoder.is_none() {
-            self.encoder = Some(
-                self.owner
+    fn commands<'a>(
+        owner: &Device,
+        encoder: &'a mut Option<Arc<core::command::CommandEncoder>>,
+    ) -> Result<&'a Arc<core::command::CommandEncoder>> {
+        if encoder.is_none() {
+            *encoder = Some(
+                owner
                     .create_command_encoder("WR commands")
                     .map_err(|e| e.to_string())?,
             );
         }
-        Ok(self.encoder.as_ref().unwrap().clone())
+        Ok(encoder.as_ref().unwrap())
     }
     fn finish_encoder(&mut self) -> Option<Arc<core::command::CommandBuffer>> {
         let encoder = self.encoder.take()?;
@@ -626,14 +639,23 @@ impl RenderDevice {
             let bindings = &mut self.bindings;
             native.drain_retired_shared_views(|view| bindings.forget_view_key(view));
         }
+        let observed = self.last_callback_submission.load(Ordering::Acquire);
         while self
             .in_flight
             .front()
-            .is_some_and(|i| *i <= self.completed.load(Ordering::Acquire))
+            .is_some_and(|entry| entry.submission <= observed || entry.tail <= self.completed)
         {
-            self.in_flight.pop_front();
+            self.completed = self.completed.max(self.in_flight.pop_front().unwrap().tail);
         }
         Ok(())
+    }
+    pub(super) fn completed_submission(&self) -> core::SubmissionIndex {
+        let observed = self.last_callback_submission.load(Ordering::Acquire);
+        self.in_flight
+            .iter()
+            .rev()
+            .find(|entry| entry.submission <= observed)
+            .map_or(self.completed, |entry| self.completed.max(entry.tail))
     }
     pub(super) fn submit(&mut self) -> Result<core::SubmissionIndex> {
         self.submit_inner(false)
@@ -654,9 +676,9 @@ impl RenderDevice {
         #[cfg(not(target_os = "linux"))]
         let retiring = false;
         if !retiring && self.in_flight.len() >= 2 {
-            let index = self.in_flight.pop_front().unwrap();
+            let index = self.in_flight.pop_front().unwrap().tail;
             self.owner.wait_for(index).map_err(|e| e.to_string())?;
-            self.completed.fetch_max(index, Ordering::Release);
+            self.completed = self.completed.max(index);
         }
         self.collect_native_commands()?;
         let mut commands = std::mem::take(&mut self.ordered_commands);
@@ -683,25 +705,30 @@ impl RenderDevice {
                 }
             }
         }
-        let completed = self.completed.clone();
-        let tail = Arc::new(std::sync::OnceLock::new());
-        let callback_tail = tail.clone();
-        let queue_owner = self.owner.clone();
-        let queue_access = queue_owner.queue_access();
-        // Presentation and pending writes can add core submissions before this callback.
-        let index = self
+        let index = self.track_submission(index)?;
+        Ok(index)
+    }
+    fn track_submission(
+        &mut self,
+        submission: core::SubmissionIndex,
+    ) -> Result<core::SubmissionIndex> {
+        let observed = self.last_callback_submission.clone();
+        let queue_access = self.owner.queue_access();
+        // The callback can run before registration returns the tail. It reports the
+        // earlier submission index, which identifies the tail stored in `in_flight`.
+        let tail = self
             .owner
             .queue
             .on_submitted_work_done(Box::new(move || {
-                completed.fetch_max(*callback_tail.wait(), Ordering::Release);
+                observed.fetch_max(submission, Ordering::Release);
             }))
-            .unwrap_or(index);
-        tail.set(index).unwrap();
+            .unwrap_or(submission);
         drop(queue_access);
         self.owner.check().map_err(|e| e.to_string())?;
-        self.submitted = index;
-        self.in_flight.push_back(index);
-        Ok(index)
+        self.submitted = tail;
+        self.in_flight
+            .push_back(InFlightSubmission { submission, tail });
+        Ok(tail)
     }
     pub fn begin_frame(&mut self) -> Result<GpuFrameId> {
         if self.inside_frame {
@@ -737,8 +764,8 @@ impl RenderDevice {
         let capture = std::mem::take(&mut self.capture_this_frame);
         let had_output = self.surface.as_ref().is_some_and(|s| s.has_output());
         let snapshot = if capture && self.surface.as_ref().is_some_and(|s| s.snapshot_enabled()) {
-            let encoder = self.commands()?;
-            Some(self.surface.as_ref().unwrap().snapshot(&encoder)?)
+            let encoder = Self::commands(&self.owner, &mut self.encoder)?;
+            Some(self.surface.as_ref().unwrap().snapshot(encoder)?)
         } else {
             None
         };
@@ -881,7 +908,7 @@ impl RenderDevice {
         } else {
             None
         };
-        let encoder = self.commands()?;
+        let encoder = Self::commands(&self.owner, &mut self.encoder)?;
         let attachments = [Some(core::command::RenderPassColorAttachment {
             view: pass.color.levels[pass.level as usize].clone(),
             depth_slice: None,
@@ -1249,9 +1276,9 @@ impl RenderDevice {
             self.flush_pass(StoreOp::Store)?;
         }
         let image = self.textures.image(texture)?;
-        let encoder = self.commands()?;
+        let encoder = Self::commands(&self.owner, &mut self.encoder)?;
         self.owner
-            .upload_texture_pooled(&encoder, &image.raw, 0, rect, data, stride, 0, format, Some(&mut self.texture_uploads))
+            .upload_texture_pooled(encoder, &image.raw, 0, rect, data, stride, 0, format, Some(&mut self.texture_uploads))
             .map_err(|e| e.to_string())?;
         self.schedule_mipmaps(image);
         Ok(())
@@ -1275,14 +1302,14 @@ impl RenderDevice {
         if !chunks.is_empty() && self.pass.as_ref().is_some_and(|p| !p.started || p.native.is_some()) {
             self.flush_pass(StoreOp::Store)?;
         }
-        let encoder = self.commands()?;
+        let encoder = Self::commands(&self.owner, &mut self.encoder)?;
         let bytes = self.uploads.flush(buffer, mapping, used)?;
         let mut images = Vec::new();
         for chunk in chunks {
             let image = self.textures.image(chunk.texture)?;
             self.owner
                 .upload_texture_pooled(
-                    &encoder,
+                    encoder,
                     &image.raw,
                     0,
                     chunk.rect,
@@ -1393,10 +1420,10 @@ impl RenderDevice {
     ) -> Result<()> {
         self.flush_pass(StoreOp::Store)?;
         self.collect_native_commands()?;
-        let encoder = self.commands()?;
+        let encoder = Self::commands(&self.owner, &mut self.encoder)?;
         let readback = self
             .owner
-            .encode_readback(&encoder, &image.raw, 0, rect, Some(format))
+            .encode_readback(encoder, &image.raw, 0, rect, Some(format))
             .map_err(|e| e.to_string())?;
         if restore_sampling {
             encoder.transition_resources(
