@@ -31,6 +31,7 @@ use indexed_tiles::TileCache;
 mod primitive_pass;
 use primitive_pass::PrimitivePipelines;
 
+#[cfg_attr(test, derive(Clone))]
 struct Draw {
     pipeline: Arc<DrawPipeline>,
     bindings: Arc<core::binding_model::BindGroup>,
@@ -44,6 +45,7 @@ struct Draw {
     scissor: DeviceIntRect,
 }
 
+#[cfg(test)]
 enum PassCommand {
     Draw(Draw),
     Clear {
@@ -53,6 +55,7 @@ enum PassCommand {
     },
 }
 
+#[cfg(test)]
 impl From<Draw> for PassCommand {
     fn from(draw: Draw) -> Self { Self::Draw(draw) }
 }
@@ -62,6 +65,12 @@ impl PassCommand {
     fn draw(&self) -> &Draw {
         match self { Self::Draw(draw) => draw, _ => panic!("expected draw") }
     }
+}
+
+struct Clear {
+    rect: DeviceIntRect,
+    color: Option<[f32; 4]>,
+    depth: Option<f32>,
 }
 
 #[derive(Default)]
@@ -75,6 +84,7 @@ struct InlineDrawState {
     quad_bound: bool,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct InstanceSlice {
     buffer: Arc<core::resource::Buffer>,
     offset: u64,
@@ -349,6 +359,9 @@ struct Pass {
     viewport: DeviceIntRect,
     scissor: Option<DeviceIntRect>,
     started: bool,
+    native: Option<core::command::RenderPass>,
+    state: InlineDrawState,
+    #[cfg(test)]
     pending: Vec<PassCommand>,
 }
 
@@ -798,6 +811,9 @@ impl RenderDevice {
             descriptor: *descriptor,
             scissor: None,
             started: false,
+            native: None,
+            state: InlineDrawState::default(),
+            #[cfg(test)]
             pending: Vec::new(),
         });
         Ok(())
@@ -815,13 +831,31 @@ impl RenderDevice {
     }
     fn flush_pass(&mut self, depth_store: StoreOp) -> Result<()> {
         self.flush_mipmaps()?;
-        let Some(mut pass) = self.pass.take() else {
-            return Ok(());
-        };
-        if pass.started && pass.pending.is_empty() && depth_store == StoreOp::Store {
-            self.pass = Some(pass);
+        let Some(pass) = &self.pass else { return Ok(()); };
+        if pass.started && pass.native.is_none() && depth_store == StoreOp::Store {
             return Ok(());
         }
+        self.ensure_render_pass()?;
+        let pass = self.pass.as_mut().unwrap();
+        let mut native = pass.native.take().unwrap();
+        native.set_depth_store_op(if depth_store == StoreOp::Discard {
+            wgt::StoreOp::Discard
+        } else {
+            wgt::StoreOp::Store
+        });
+        native.end();
+        pass.state = InlineDrawState::default();
+        #[cfg(test)]
+        pass.pending.clear();
+        Ok(())
+    }
+
+    fn ensure_render_pass(&mut self) -> Result<()> {
+        if self.pass.as_ref().is_some_and(|p| p.native.is_some()) {
+            return Ok(());
+        }
+        self.flush_mipmaps()?;
+        let mut pass = self.pass.take().ok_or("No Vulkan render pass is active")?;
         let full = pass.bounds;
         let area = pass
             .descriptor
@@ -840,38 +874,30 @@ impl RenderDevice {
         } else {
             pass.descriptor.depth_load
         };
-        if !whole && !pass.started {
-            let color = match color_load {
-                LoadOp::Clear(c) => Some(c),
-                _ => None,
-            };
-            let depth = match depth_load {
-                LoadOp::Clear(d) => Some(d),
-                _ => None,
-            };
-            if let Some(clear) = Self::clear_command(&pass, area, color, depth)? {
-                pass.pending.insert(0, clear);
-            }
-        }
+        let initial_clear = if !whole && !pass.started {
+            let color = match color_load { LoadOp::Clear(c) => Some(c), _ => None };
+            let depth = match depth_load { LoadOp::Clear(d) => Some(d), _ => None };
+            Self::clear_command(&pass, area, color, depth)?
+        } else {
+            None
+        };
         let encoder = self.commands()?;
-        let mut native = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
+        let attachments = [Some(core::command::RenderPassColorAttachment {
+            view: pass.color.levels[pass.level as usize].clone(),
+            depth_slice: None,
+            resolve_target: None,
+            load_op: match color_load {
+                LoadOp::Clear(c) if whole => wgt::LoadOp::Clear(wgt::Color {
+                    r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64,
+                }),
+                LoadOp::DontCare if whole => wgt::LoadOp::Clear(wgt::Color::TRANSPARENT),
+                _ => wgt::LoadOp::Load,
+            },
+            store_op: wgt::StoreOp::Store,
+        })];
+        let native = encoder.begin_render_pass(core::command::ResolvedRenderPassDescriptor {
             label: Some("WR render pass".into()),
-            color_attachments: Cow::Owned(vec![Some(core::command::RenderPassColorAttachment {
-                view: pass.color.levels[pass.level as usize].clone(),
-                depth_slice: None,
-                resolve_target: None,
-                load_op: match color_load {
-                    LoadOp::Clear(c) if whole => wgt::LoadOp::Clear(wgt::Color {
-                        r: c[0] as f64,
-                        g: c[1] as f64,
-                        b: c[2] as f64,
-                        a: c[3] as f64,
-                    }),
-                    LoadOp::DontCare if whole => wgt::LoadOp::Clear(wgt::Color::TRANSPARENT),
-                    _ => wgt::LoadOp::Load,
-                },
-                store_op: wgt::StoreOp::Store,
-            })]),
+            color_attachments: Cow::Borrowed(&attachments),
             depth_stencil_attachment: pass.depth.as_ref().map(|depth| {
                 core::command::RenderPassDepthStencilAttachment {
                     view: depth.levels[0].clone(),
@@ -881,11 +907,7 @@ impl RenderDevice {
                             LoadOp::DontCare => wgt::LoadOp::Clear(Some(1.0)),
                             _ => wgt::LoadOp::Load,
                         }),
-                        store_op: Some(if depth_store == StoreOp::Discard {
-                            wgt::StoreOp::Discard
-                        } else {
-                            wgt::StoreOp::Store
-                        }),
+                        store_op: Some(wgt::StoreOp::Store),
                         read_only: false,
                     },
                     stencil: core::command::PassChannel {
@@ -897,24 +919,38 @@ impl RenderDevice {
             }),
             ..Default::default()
         });
-        let mut state = InlineDrawState::default();
-        for command in pass.pending.drain(..) {
-            let draw = match command {
-                PassCommand::Draw(draw) => draw,
-                PassCommand::Clear { rect, color, depth } => {
-                    native.clear_attachments(
-                        color.map(|c| wgt::Color {
-                            r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64,
-                        }),
-                        depth,
-                        core::command::Rect {
-                            x: rect.min.x as u32, y: rect.min.y as u32,
-                            w: rect.width() as u32, h: rect.height() as u32,
-                        },
-                    );
-                    continue;
-                }
-            };
+        pass.native = Some(native);
+        pass.started = true;
+        if let Some(clear) = initial_clear {
+            Self::record_clear(&mut pass, clear);
+        }
+        self.pass = Some(pass);
+        Ok(())
+    }
+
+    fn record_clear(pass: &mut Pass, clear: Clear) {
+        let Clear { rect, color, depth } = clear;
+        pass.native.as_mut().unwrap().clear_attachments(
+            color.map(|c| wgt::Color {
+                r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64,
+            }),
+            depth,
+            core::command::Rect {
+                x: rect.min.x as u32, y: rect.min.y as u32,
+                w: rect.width() as u32, h: rect.height() as u32,
+            },
+        );
+        #[cfg(test)]
+        pass.pending.push(PassCommand::Clear { rect, color, depth });
+    }
+
+    fn record_draw(&mut self, draw: Draw) -> Result<()> {
+        self.ensure_render_pass()?;
+        let pass = self.pass.as_mut().unwrap();
+        #[cfg(test)]
+        pass.pending.push(PassCommand::Draw(draw.clone()));
+        let native = pass.native.as_mut().unwrap();
+        let state = &mut pass.state;
             let pipeline = Arc::as_ptr(&draw.pipeline.raw);
             let pipeline_changed = state.pipeline.replace(pipeline) != Some(pipeline);
             if pipeline_changed {
@@ -979,10 +1015,6 @@ impl RenderDevice {
             } else {
                 native.draw(draw.count, draw.instance_count, draw.first, 0);
             }
-        }
-        native.end();
-        pass.started = true;
-        self.pass = Some(pass);
         Ok(())
     }
     fn clear_command(
@@ -990,21 +1022,21 @@ impl RenderDevice {
         rect: DeviceIntRect,
         color: Option<[f32; 4]>,
         mut depth: Option<f32>,
-    ) -> Result<Option<PassCommand>> {
+    ) -> Result<Option<Clear>> {
         if depth.is_some_and(|d| !(0.0..=1.0).contains(&d))
             || (depth.is_some() && pass.depth.is_none())
         {
             return Err("Invalid Vulkan depth clear".into());
         }
         let Some(rect) = rect.intersection(&pass.bounds) else { return Ok(None); };
-        if !pass.started && pass.pending.is_empty()
+        if !pass.started
             && matches!(pass.descriptor.depth_load, LoadOp::DontCare)
             && depth == Some(1.0)
         {
             depth = None;
         }
         Ok((color.is_some() || depth.is_some())
-            .then_some(PassCommand::Clear { rect, color, depth }))
+            .then_some(Clear { rect, color, depth }))
     }
     pub fn clear_target(
         &mut self,
@@ -1015,12 +1047,12 @@ impl RenderDevice {
         if self.skipped_pass {
             return Ok(());
         }
-        let mut pass = self.pass.take().ok_or("No Vulkan render pass is active")?;
+        let pass = self.pass.as_ref().ok_or("No Vulkan render pass is active")?;
         let rect = rect.map(|r| r.cast_unit()).unwrap_or(pass.bounds);
-        if let Some(draw) = Self::clear_command(&pass, rect, color, depth)? {
-            pass.pending.push(draw);
+        if let Some(clear) = Self::clear_command(pass, rect, color, depth)? {
+            self.ensure_render_pass()?;
+            Self::record_clear(self.pass.as_mut().unwrap(), clear);
         }
-        self.pass = Some(pass);
         Ok(())
     }
     pub fn draw(
@@ -1203,8 +1235,7 @@ impl RenderDevice {
             instance_count: instances as u32,
             scissor,
         };
-        self.pass.as_mut().unwrap().pending.push(draw.into());
-        Ok(())
+        self.record_draw(draw)
     }
     pub fn upload_texture_region(
         &mut self,
@@ -1214,7 +1245,7 @@ impl RenderDevice {
         format: Option<ImageFormat>,
         data: &[u8],
     ) -> Result<()> {
-        if self.pass.as_ref().is_some_and(|p| !p.started || !p.pending.is_empty()) {
+        if self.pass.as_ref().is_some_and(|p| !p.started || p.native.is_some()) {
             self.flush_pass(StoreOp::Store)?;
         }
         let image = self.textures.image(texture)?;
@@ -1241,7 +1272,7 @@ impl RenderDevice {
         used: usize,
         chunks: &[UploadChunk<'_>],
     ) -> Result<()> {
-        if !chunks.is_empty() && self.pass.as_ref().is_some_and(|p| !p.started || !p.pending.is_empty()) {
+        if !chunks.is_empty() && self.pass.as_ref().is_some_and(|p| !p.started || p.native.is_some()) {
             self.flush_pass(StoreOp::Store)?;
         }
         let encoder = self.commands()?;

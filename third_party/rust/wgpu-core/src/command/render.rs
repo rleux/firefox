@@ -4006,6 +4006,29 @@ impl RenderPass {
         Ok(())
     }
 
+    /// Finalize depth preservation before ending a pass.
+    pub fn set_depth_store_op(&mut self, store: StoreOp) {
+        if let Err(error) = self.set_depth_store_op_inner(store) {
+            self.device.handle_error(error, self.label(), "RenderPass::set_depth_store_op");
+        }
+    }
+
+    fn set_depth_store_op_inner(&mut self, store: StoreOp) -> Result<(), PassStateError> {
+        let base = pass_base!(self, PassErrorScope::Pass);
+        if let Some(attachment) = &mut self.depth_stencil_attachment {
+            match &mut attachment.depth {
+                ResolvedPassChannel::Operational(ops) => ops.store = store,
+                ResolvedPassChannel::ReadOnly if store != StoreOp::Store => {
+                    base.error.get_or_insert(
+                        RenderPassErrorInner::InvalidDepthOps.map_pass_err(PassErrorScope::Pass),
+                    );
+                }
+                ResolvedPassChannel::ReadOnly => {}
+            }
+        }
+        Ok(())
+    }
+
     fn set_immediates_inner(&mut self, offset: u32, data: &[u8]) -> Result<(), PassStateError> {
         let scope = PassErrorScope::SetImmediate;
         let base = pass_base!(self, scope);

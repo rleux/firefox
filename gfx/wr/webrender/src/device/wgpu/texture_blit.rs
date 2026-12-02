@@ -253,9 +253,12 @@ impl RenderDevice {
                 color_load: LoadOp::Load,
                 depth_load: LoadOp::Load,
             },
-            pending: vec![draw.into()],
+            native: None,
+            state: InlineDrawState::default(),
+            #[cfg(test)]
+            pending: Vec::new(),
         });
-        let result = self.flush_pass(StoreOp::Store);
+        let result = self.record_draw(draw).and_then(|_| self.flush_pass(StoreOp::Store));
         self.pass = previous;
         result
     }
