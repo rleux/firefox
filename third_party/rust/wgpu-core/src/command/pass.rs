@@ -141,6 +141,7 @@ pub(crate) fn set_bind_group<E>(
     num_dynamic_offsets: usize,
     bind_group: Option<Arc<BindGroup>>,
     merge_bind_groups: bool,
+    resources_prepared: bool,
 ) -> Result<(), E>
 where
     E: From<DeviceError>
@@ -178,7 +179,9 @@ where
         // not the bind group is actually used by the pipeline.
         let bind_group = state.base.tracker.bind_groups.insert_single(bind_group);
 
-        bind_group.same_device(device)?;
+        if !resources_prepared {
+            bind_group.same_device(device)?;
+        }
 
         bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
 
