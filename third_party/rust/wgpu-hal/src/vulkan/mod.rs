@@ -1294,7 +1294,8 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
-    framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
+    // The flag records use since the last completed recording was reset.
+    framebuffers: FastHashMap<FramebufferKey, (vk::Framebuffer, bool)>,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,
@@ -1323,7 +1324,7 @@ impl Drop for CommandEncoder {
             self.device.raw.destroy_command_pool(self.raw, None);
         }
 
-        for (_, fb) in self.framebuffers.drain() {
+        for (_, (fb, _)) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(fb, None) };
         }
 

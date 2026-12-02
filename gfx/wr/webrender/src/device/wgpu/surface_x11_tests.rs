@@ -689,7 +689,7 @@ fn native_empty_surface_present_includes_core_submission_in_completion() {
     let observed = backend.owner.queue.on_submitted_work_done(Box::new(|| {}));
     assert!(observed.is_none_or(|tail| tail <= index));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while backend.completed.load(Ordering::Acquire) < index {
+    while backend.completed_submission() < index {
         backend.poll().unwrap();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
