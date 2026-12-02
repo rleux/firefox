@@ -39,6 +39,31 @@ fn clip_source_axis(
 }
 
 impl RenderDevice {
+    pub(super) fn copy_scratch(&mut self, size: wgt::Extent3d, format: wgt::TextureFormat)
+        -> Result<Arc<core::resource::Texture>>
+    {
+        if let Some(texture) = &self.copy_scratch {
+            let desc = texture.descriptor();
+            if desc.format == format && desc.size.width >= size.width
+                && desc.size.height >= size.height {
+                return Ok(texture.clone());
+            }
+        }
+        let texture = self.owner.create_texture(&core::resource::TextureDescriptor {
+            label: Some("WR copy scratch".into()), size, format,
+            mip_level_count: 1, sample_count: 1, dimension: wgt::TextureDimension::D2,
+            usage: wgt::TextureUsages::COPY_SRC | wgt::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: vec![],
+        }).map_err(|e| e.to_string())?;
+        let (bw, bh) = format.block_dimensions();
+        let bytes = u64::from(size.width.div_ceil(bw)) * u64::from(size.height.div_ceil(bh))
+            * u64::from(format.block_copy_size(None).unwrap_or(16));
+        // Ordered copies can reuse one scratch image; bound retention after large blits.
+        self.copy_scratch = (bytes <= 16 * 1024 * 1024).then(|| texture.clone());
+        Ok(texture)
+    }
+
     pub fn blit_render_target(
         &mut self,
         source: ReadTarget,
@@ -146,9 +171,39 @@ impl RenderDevice {
             && source_rect.size() == target_rect.size()
             && source_rect.width() > 0 && source_rect.height() > 0;
         let feedback = Arc::ptr_eq(&source.raw, &target.raw) && source_level == target_level;
+        if copy {
+            let size = wgt::Extent3d {
+                width: (x[3] - x[2]) as u32, height: (y[3] - y[2]) as u32,
+                depth_or_array_layers: 1,
+            };
+            let mut source_info = wgt::TexelCopyTextureInfo {
+                texture: source.raw.clone(), mip_level: source_level,
+                origin: wgt::Origin3d { x: x[0] as u32, y: y[0] as u32, z: 0 },
+                aspect: wgt::TextureAspect::All,
+            };
+            if feedback {
+                let scratch = wgt::TexelCopyTextureInfo {
+                    texture: self.copy_scratch(size, source.format())?, mip_level: 0,
+                    origin: wgt::Origin3d::ZERO, aspect: wgt::TextureAspect::All,
+                };
+                Self::commands(&self.owner, &mut self.encoder)?
+                    .copy_texture_to_texture(&source_info, &scratch, &size);
+                source_info = scratch;
+            }
+            Self::commands(&self.owner, &mut self.encoder)?.copy_texture_to_texture(
+                &source_info,
+                &wgt::TexelCopyTextureInfo {
+                    texture: target.raw.clone(), mip_level: target_level,
+                    origin: wgt::Origin3d { x: x[2] as u32, y: y[2] as u32, z: 0 },
+                    aspect: wgt::TextureAspect::All,
+                },
+                &size,
+            );
+            return Ok(());
+        }
         if feedback {
             // Linear sampling needs one neighboring texel beyond the requested region.
-            let padding = if !copy && filter == TextureFilter::Linear { 1 } else { 0 };
+            let padding = if filter == TextureFilter::Linear { 1 } else { 0 };
             let left = ((x[0].min(x[1]).floor() as i32) - padding).max(0) as u32;
             let top = ((y[0].min(y[1]).floor() as i32) - padding).max(0) as u32;
             let right = ((x[0].max(x[1]).ceil() as i32) + padding).min(ss.width as i32) as u32;
@@ -157,7 +212,7 @@ impl RenderDevice {
             let scratch = Image::new(
                 &self.owner, size.width, size.height, source.format(), TextureFilter::Nearest, false,
             )?;
-            let encoder = self.commands()?;
+            let encoder = Self::commands(&self.owner, &mut self.encoder)?;
             encoder.copy_texture_to_texture(
                 &wgt::TexelCopyTextureInfo {
                     texture: source.raw.clone(), mip_level: source_level,
@@ -173,25 +228,6 @@ impl RenderDevice {
             y[0] -= top as f32; y[1] -= top as f32;
             source = scratch;
             source_level = 0;
-        }
-        if copy {
-            self.commands()?.copy_texture_to_texture(
-                &wgt::TexelCopyTextureInfo {
-                    texture: source.raw.clone(), mip_level: source_level,
-                    origin: wgt::Origin3d { x: x[0] as u32, y: y[0] as u32, z: 0 },
-                    aspect: wgt::TextureAspect::All,
-                },
-                &wgt::TexelCopyTextureInfo {
-                    texture: target.raw.clone(), mip_level: target_level,
-                    origin: wgt::Origin3d { x: x[2] as u32, y: y[2] as u32, z: 0 },
-                    aspect: wgt::TextureAspect::All,
-                },
-                &wgt::Extent3d {
-                    width: (x[3] - x[2]) as u32, height: (y[3] - y[2]) as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            return Ok(());
         }
         let format = target.format();
         let pipeline = if let Some(pipeline) = self.blit_pipelines.get(&format) {
@@ -284,9 +320,9 @@ impl RenderDevice {
             height: u32::try_from(height).map_err(|e| e.to_string())?,
             depth_or_array_layers: 1,
         };
-        let info = |image: &Arc<Image>, x: usize, y: usize| -> Result<_> {
+        let info = |raw: &Arc<core::resource::Texture>, x: usize, y: usize| -> Result<_> {
             Ok(wgt::TexelCopyTextureInfo {
-                texture: image.raw.clone(),
+                texture: raw.clone(),
                 mip_level: 0,
                 origin: wgt::Origin3d {
                     x: u32::try_from(x).map_err(|e| e.to_string())?,
@@ -296,20 +332,14 @@ impl RenderDevice {
                 aspect: wgt::TextureAspect::All,
             })
         };
-        let encoder = self.commands()?;
         if Arc::ptr_eq(&source.raw, &target.raw) {
-            let scratch = Image::new(
-                &self.owner,
-                size.width,
-                size.height,
-                source.format(),
-                TextureFilter::Nearest,
-                false,
-            )?;
-            encoder.copy_texture_to_texture(&info(&source, x, y)?, &info(&scratch, 0, 0)?, &size);
-            encoder.copy_texture_to_texture(&info(&scratch, 0, 0)?, &info(&target, dx, dy)?, &size);
+            let scratch = self.copy_scratch(size, source.format())?;
+            let encoder = Self::commands(&self.owner, &mut self.encoder)?;
+            encoder.copy_texture_to_texture(&info(&source.raw, x, y)?, &info(&scratch, 0, 0)?, &size);
+            encoder.copy_texture_to_texture(&info(&scratch, 0, 0)?, &info(&target.raw, dx, dy)?, &size);
         } else {
-            encoder.copy_texture_to_texture(&info(&source, x, y)?, &info(&target, dx, dy)?, &size);
+            let encoder = Self::commands(&self.owner, &mut self.encoder)?;
+            encoder.copy_texture_to_texture(&info(&source.raw, x, y)?, &info(&target.raw, dx, dy)?, &size);
         }
         Ok(())
     }
