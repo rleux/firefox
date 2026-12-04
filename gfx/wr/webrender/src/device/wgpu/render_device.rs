@@ -276,8 +276,9 @@ type BindingKey = (usize, usize, smallvec::SmallVec<[(usize, u32); 8]>);
 #[derive(Default)]
 struct BindingCache {
     entries: crate::internal_types::FastHashMap<
-        BindingKey, (Arc<core::binding_model::BindGroup>, usize)
+        BindingKey, (Arc<core::binding_model::BindGroup>, usize, bool)
     >,
+    has_transient: bool,
 }
 
 impl BindingCache {
@@ -290,6 +291,7 @@ impl BindingCache {
         textures: &[(Cow<'_, Arc<core::resource::TextureView>>, TextureFilter)],
         samplers: &Samplers,
         frame: usize,
+        transient: bool,
     ) -> Result<Arc<core::binding_model::BindGroup>> {
         // The cached group owns the layout and resources whose addresses form its key.
         let key = (
@@ -297,8 +299,10 @@ impl BindingCache {
             uniform.map_or(0, |b| Arc::as_ptr(b) as usize),
             textures.iter().map(|(v, f)| (Arc::as_ptr(v.as_ref()) as usize, *f as u32)).collect(),
         );
-        if let Some((group, used)) = self.entries.get_mut(&key) {
+        self.has_transient |= transient;
+        if let Some((group, used, expires)) = self.entries.get_mut(&key) {
             *used = frame;
+            *expires |= transient;
             return Ok(group.clone());
         }
         let textures: smallvec::SmallVec<[_; 8]> = textures.iter()
@@ -306,16 +310,24 @@ impl BindingCache {
         let group = pipeline.create_bindings(uniform.cloned(), &textures, &[], samplers)
             .map_err(|e| e.to_string())?;
         if self.entries.len() == Self::CAPACITY {
-            let oldest = self.entries.iter().min_by_key(|(_, (_, used))| *used)
+            let oldest = self.entries.iter().min_by_key(|(_, (_, used, _))| *used)
                 .unwrap().0.clone();
             self.entries.remove(&oldest);
         }
-        self.entries.insert(key, (group.clone(), frame));
+        self.entries.insert(key, (group.clone(), frame, transient));
         Ok(group)
     }
 
     fn retire(&mut self, frame: usize) {
-        self.entries.retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+        // Owned textures evict their bindings on deletion; imports still expire.
+        if !self.has_transient { return; }
+        let mut has_transient = false;
+        self.entries.retain(|_, (_, used, transient)| {
+            let keep = !*transient || frame.saturating_sub(*used) <= 3;
+            has_transient |= keep && *transient;
+            keep
+        });
+        self.has_transient = has_transient;
     }
 
     fn forget_view(&mut self, view: &Arc<core::resource::TextureView>) {
@@ -753,7 +765,6 @@ impl RenderDevice {
         self.programs.unbind();
         self.vertex_arrays.unbind();
         self.bindings.retire(self.frame.0);
-        self.tiles.retire(self.frame.0);
         self.textures.begin_frame(self.frame);
         Ok(self.frame)
     }
@@ -1123,19 +1134,20 @@ impl RenderDevice {
             .map_err(|e| e.to_string())?;
         let program = self.programs.current()?;
         let mut textures = smallvec::SmallVec::<[_; 8]>::new();
+        let mut transient = false;
         for (binding, slot) in program.shader.textures.iter().zip(&program.slots) {
             let resource = self
                 .textures
                 .binding(*slot)
                 .ok_or("Invalid Vulkan texture slot")?;
-            let (image, filter) = match resource {
+            let (image, filter, external) = match resource {
                 Some(resource) => resource,
                 None if matches!(
                     binding.name,
                     "sColor0" | "sColor1" | "sColor2" | "sClipMask"
                 ) =>
                 {
-                    (self.fallback.as_ref(), TextureFilter::Nearest)
+                    (self.fallback.as_ref(), TextureFilter::Nearest, false)
                 }
                 None => return Err(format!("Missing Vulkan texture {}", binding.name)),
             };
@@ -1147,6 +1159,7 @@ impl RenderDevice {
             {
                 return Err("Vulkan draw attachment feedback is unsupported".into());
             }
+            transient |= external;
             textures.push((Cow::Borrowed(&image.sampled), filter));
         }
         let snapshot = if program.shader.projection_stages != 0 {
@@ -1159,7 +1172,7 @@ impl RenderDevice {
             None
         };
         let uniform = snapshot.as_deref().and_then(Option::as_ref);
-        let bindings = self.bindings.get(&pipeline, uniform, &textures, &self.samplers, self.frame.0)?;
+        let bindings = self.bindings.get(&pipeline, uniform, &textures, &self.samplers, self.frame.0, transient)?;
         drop(textures);
         drop(snapshot);
         let vertex_arrays = &self.vertex_arrays;

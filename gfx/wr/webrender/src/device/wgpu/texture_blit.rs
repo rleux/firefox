@@ -255,7 +255,7 @@ impl RenderDevice {
         } else {
             self.bindings.get(&pipeline, Some(&uniform),
                 &[(Cow::Borrowed(&source.levels[source_level as usize]), filter)],
-                &self.samplers, self.frame.0)?
+                &self.samplers, self.frame.0, true)?
         };
         let instances = self.instances.append(
             &self.owner, &mut self.instance_pool,

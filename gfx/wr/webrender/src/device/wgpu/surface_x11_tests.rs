@@ -772,3 +772,37 @@ fn native_surface_destroys_core_surface_before_pinned_window_owner() {
     }
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
+
+#[test]
+#[ignore = "Requires native X11, Vulkan presentation and Khronos validation"]
+fn native_surface_views_survive_present_resize_and_surface_drop() {
+    let (window, owner, mut surface) = setup();
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut retained = Vec::new();
+    for size in [[64, 48], [32, 24], [64, 48]] {
+        window.resize(size);
+        for frame in 0..12 {
+            surface.begin_frame();
+            let image = surface.acquire(size).unwrap().unwrap();
+            let color = if frame % 2 == 0 { wgt::Color::RED } else { wgt::Color::GREEN };
+            let index = owner.submit(&[clear(&owner, &image, color)]).unwrap();
+            if frame == 0 {
+                retained.push(image.sampled.clone());
+                retained.push(image.raw.create_view(&core::resource::TextureViewDescriptor {
+                    dimension: Some(wgt::TextureViewDimension::D2Array),
+                    ..Default::default()
+                }));
+            }
+            drop(image);
+            surface.present().unwrap();
+            owner.wait_for(index).unwrap();
+            presented_size(&window, size, if frame % 2 == 0 { 0xff0000 } else { 0x00ff00 });
+        }
+    }
+    drop(surface);
+    drop(window);
+    drop(retained);
+    owner.poll().unwrap();
+    drop(owner);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}

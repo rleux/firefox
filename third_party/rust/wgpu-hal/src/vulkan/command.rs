@@ -252,10 +252,11 @@ impl super::CommandEncoder {
     fn make_framebuffer(
         &mut self,
         key: super::FramebufferKey,
+        keep_alive: u32,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
         Ok(match self.framebuffers.entry(key) {
             Entry::Occupied(mut e) => {
-                e.get_mut().1 = true;
+                e.get_mut().1 = keep_alive;
                 e.get().0
             },
             Entry::Vacant(e) => {
@@ -274,7 +275,7 @@ impl super::CommandEncoder {
                     .attachments(attachment_views);
 
                 let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
-                e.insert((raw, true)).0
+                e.insert((raw, keep_alive)).0
             }
         })
     }
@@ -390,11 +391,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Keep the last recording's working set. Attachment identities in the key
-        // prevent reuse after view destruction, even if Vulkan recycles a handle.
+        // Keep surface framebuffers through one swapchain-image rotation. Unique view
+        // identities still prevent reuse across destruction or swapchain replacement.
         // reset_all is called only after these command buffers have completed.
-        self.framebuffers.retain(|_, (framebuffer, used)| {
-            if std::mem::replace(used, false) {
+        self.framebuffers.retain(|_, (framebuffer, remaining)| {
+            if *remaining != 0 {
+                *remaining -= 1;
                 true
             } else {
                 unsafe { self.device.raw.destroy_framebuffer(*framebuffer, None) };
@@ -1061,8 +1063,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
             extent: desc.extent,
         };
 
+        let mut fb_keep_alive = 1;
         for cat in desc.color_attachments {
             if let Some(cat) = cat.as_ref() {
+                if let Some(views) = &cat.target.view.swapchain_views {
+                    fb_keep_alive = fb_keep_alive.max(views.views.len() as u32);
+                }
+                if let Some(views) = cat.resolve_target.as_ref().and_then(|r| r.view.swapchain_views.as_ref()) {
+                    fb_keep_alive = fb_keep_alive.max(views.views.len() as u32);
+                }
                 let color_view = if cat.target.view.dimension == wgt::TextureViewDimension::D3 {
                     let key = super::TempTextureViewKey {
                         texture: cat.target.view.raw_texture,
@@ -1148,7 +1157,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 stencil: 0,
             });
         fb_key.raw_pass = raw_pass;
-        let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
+        let raw_framebuffer = self.make_framebuffer(fb_key, fb_keep_alive).unwrap();
 
         let vk_info = vk::RenderPassBeginInfo::default()
             .render_pass(raw_pass)

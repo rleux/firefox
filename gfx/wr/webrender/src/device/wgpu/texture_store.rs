@@ -324,14 +324,15 @@ impl TextureStore {
         }
     }
 
-    pub fn binding(&self, slot: usize) -> Option<Option<(&Texture, TextureFilter)>> {
+    pub fn binding(&self, slot: usize) -> Option<Option<(&Texture, TextureFilter, bool)>> {
         self.bound.get(slot).map(|binding| {
             binding.as_ref().map(|binding| match binding {
                 Binding::Owned(id) => (
                     self.entries[id].color.as_ref(),
                     self.entries[id].color.filter,
+                    false,
                 ),
-                Binding::External { texture, filter } => (texture.as_ref(), *filter),
+                Binding::External { texture, filter } => (texture.as_ref(), *filter, true),
             })
         })
     }
