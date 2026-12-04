@@ -628,6 +628,8 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
             );
         }
     }
+    native.bindings.retire(native.frame.0 + 4);
+    assert!(native.bindings.entries.is_empty(), "external bindings must expire");
     native.begin_frame().unwrap();
     GpuBackend::bind_vertex_array(&mut native, &array);
     native.begin_render_pass(&pass(size)).unwrap();
@@ -1701,4 +1703,46 @@ fn copy_scratch_reuse_is_bounded_and_format_specific() {
     assert!(native.copy_scratch.is_none());
     drop(large);
     GpuBackend::deinit(&mut native);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn owned_bindings_survive_idle_frames_but_release_deleted_views() {
+    let owner = Arc::new(device());
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut native = RenderDevice::new(owner.clone()).unwrap();
+    let pipeline = DrawPipeline::new(&owner,
+        select_draw_shader("cs_scale", &["TEXTURE_2D"], false).unwrap(),
+        wgt::TextureFormat::Rgba8Unorm, false, RenderState::default(),
+        wgt::PrimitiveTopology::TriangleList).unwrap();
+    let image = Image::new(&owner, 2, 2, wgt::TextureFormat::Rgba8Unorm,
+        TextureFilter::Nearest, false).unwrap();
+    let projection = native.projections.get(&owner, &Transform3D::identity()).unwrap();
+    let textures = [(Cow::Borrowed(&image.sampled), TextureFilter::Nearest)];
+    let first = native.bindings.get(&pipeline, Some(&projection), &textures,
+        &native.samplers, 1, false).unwrap();
+    native.bindings.retire(100);
+    let second = native.bindings.get(&pipeline, Some(&projection), &textures,
+        &native.samplers, 100, false).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    let weak = Arc::downgrade(&first);
+    drop((first, second));
+    native.bindings.forget_view(&image.sampled);
+    assert!(weak.upgrade().is_none());
+    let transient = native.bindings.get(&pipeline, Some(&projection), &textures,
+        &native.samplers, 101, true).unwrap();
+    let weak = Arc::downgrade(&transient);
+    native.bindings.forget_view_key(Arc::as_ptr(&image.sampled) as usize);
+    assert!(native.bindings.entries.is_empty());
+    assert!(weak.upgrade().is_some(), "recorded commands retain their own bindings");
+    drop(transient);
+    assert!(weak.upgrade().is_none());
+    let transient = native.bindings.get(&pipeline, Some(&projection), &textures,
+        &native.samplers, 101, true).unwrap();
+    let weak = Arc::downgrade(&transient);
+    drop(transient);
+    native.bindings.retire(105);
+    assert!(weak.upgrade().is_none());
+    GpuBackend::deinit(&mut native);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
