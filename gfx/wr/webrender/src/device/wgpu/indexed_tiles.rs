@@ -24,10 +24,6 @@ pub(super) struct TileCache {
 }
 
 impl TileCache {
-    pub(super) fn retire(&mut self, frame: usize) {
-        self.textures.retain(|entry| frame.saturating_sub(entry.used) <= 3);
-    }
-
     pub(super) fn forget(&mut self, id: u32) {
         self.textures.retain(|entry| !entry.ids.contains(&id));
     }
@@ -84,7 +80,7 @@ impl RenderDevice {
             _ => {
                 let buffer = self.projections.get(&self.owner, transform)?;
                 let group = self.bindings.get(
-                    &pipeline, Some(&buffer), &[], &self.samplers, self.frame.0,
+                    &pipeline, Some(&buffer), &[], &self.samplers, self.frame.0, false,
                 )?;
                 self.tiles.projection = Some((*transform, group.clone()));
                 group

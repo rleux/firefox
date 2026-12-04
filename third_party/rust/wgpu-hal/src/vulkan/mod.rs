@@ -1016,6 +1016,28 @@ enum PresentTransition {
     ReleaseToExternal,
 }
 
+// Core views can outlive presentation and reconfiguration.
+struct SwapchainViews {
+    device: Arc<DeviceShared>,
+    views: Vec<IdentifiedTextureView>,
+    counters: Arc<wgt::HalCounters>,
+}
+
+impl fmt::Debug for SwapchainViews {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwapchainViews").field("len", &self.views.len()).finish()
+    }
+}
+
+impl Drop for SwapchainViews {
+    fn drop(&mut self) {
+        for view in &self.views {
+            unsafe { self.device.raw.destroy_image_view(view.raw, None) };
+            self.counters.texture_views.sub(1);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Texture {
     raw: vk::Image,
@@ -1025,6 +1047,7 @@ pub struct Texture {
     identity: ResourceIdentity<vk::Image>,
     /// What a transition of this texture to `TextureUses::PRESENT` does.
     present_transition: PresentTransition,
+    swapchain_view: Option<(Arc<SwapchainViews>, usize)>,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -1061,6 +1084,7 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    swapchain_views: Option<Arc<SwapchainViews>>,
 }
 
 impl crate::DynTextureView for TextureView {}
@@ -1286,8 +1310,8 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
-    // The flag records use since the last completed recording was reset.
-    framebuffers: FastHashMap<FramebufferKey, (vk::Framebuffer, bool)>,
+    // Completed recordings to retain each unused framebuffer.
+    framebuffers: FastHashMap<FramebufferKey, (vk::Framebuffer, u32)>,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,

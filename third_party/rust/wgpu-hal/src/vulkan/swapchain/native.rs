@@ -278,6 +278,37 @@ impl Surface for NativeSurface {
         let images = unsafe { functor.get_swapchain_images(raw) }
             .map_err(crate::vulkan::map_host_device_oom_err)?;
 
+        let views = (|| -> Result<_, crate::DeviceError> {
+            Ok(if config.extent.depth_or_array_layers == 1 {
+                let mut views = crate::vulkan::SwapchainViews {
+                    device: device.shared.clone(), views: Vec::with_capacity(images.len()),
+                    counters: device.counters.clone(),
+                };
+                for &image in &images {
+                    let info = vk::ImageViewCreateInfo::default()
+                        .image(image).view_type(vk::ImageViewType::TYPE_2D).format(original_format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0,
+                            level_count: 1, base_array_layer: 0, layer_count: 1,
+                        });
+                    let view = unsafe { device.shared.raw.create_image_view(&info, None) }
+                        .map_err(crate::vulkan::map_host_device_oom_and_ioca_err)?;
+                    device.counters.texture_views.add(1);
+                    views.views.push(crate::vulkan::IdentifiedTextureView {
+                        raw: view, identity: device.shared.texture_view_identity_factory.next(),
+                    });
+                }
+                Some(Arc::new(views))
+            } else { None })
+        })();
+        let views = match views {
+            Ok(views) => views,
+            Err(error) => {
+                unsafe { functor.destroy_swapchain(raw, None) };
+                return Err(error.into());
+            }
+        };
+
         // This fence is only used to throttle FIFO acquisition on Windows. It is very important to
         // avoid bad frame pacing when the Vulkan driver is using a DXGI swapchain. See
         // https://github.com/gfx-rs/wgpu/issues/8310 and
@@ -319,6 +350,7 @@ impl Surface for NativeSurface {
             functor,
             device: Arc::clone(&device.shared),
             images,
+            views,
             fence,
             config: config.clone(),
             acquire_semaphores,
@@ -344,6 +376,7 @@ pub(crate) struct NativeSwapchain {
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
+    views: Option<Arc<crate::vulkan::SwapchainViews>>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
     config: crate::SurfaceConfiguration,
@@ -402,6 +435,7 @@ pub(crate) struct NativeSwapchain {
 
 impl Drop for NativeSwapchain {
     fn drop(&mut self) {
+        self.views.take();
         unsafe {
             self.functor.destroy_swapchain(self.raw, None);
         }
@@ -587,6 +621,7 @@ impl Swapchain for NativeSwapchain {
                 },
                 identity,
                 present_transition: crate::vulkan::PresentTransition::PresentSrc,
+                swapchain_view: self.views.as_ref().map(|views| (views.clone(), index as usize)),
             },
             metadata: Box::new(NativeSurfaceTextureMetadata {
                 acquire_semaphores: acquire_semaphore_arc,

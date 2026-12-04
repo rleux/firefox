@@ -122,6 +122,7 @@ impl RenderDevice {
             let pipeline = &current_pipeline.as_ref().unwrap().1;
             let pass = self.pass.as_ref().unwrap();
             let mut textures = SmallVec::<[_; 8]>::new();
+            let mut transient = false;
             for &sampler in &self.primitives.variants[&handle].samplers {
                 let (view, filter) = match inputs.texture(sampler, &batch.key.textures) {
                     PrimitiveTexture::Owned(t, swizzle) => {
@@ -131,6 +132,7 @@ impl RenderDevice {
                         (Cow::Borrowed(&self.textures.borrow_image(t)?.sampled), t.get_filter())
                     }
                     PrimitiveTexture::External(t) => {
+                        transient = true;
                         (Cow::Owned(self.external_texture_image(t)?.sampled.clone()),
                             TextureStore::external_filter(t.image_rendering))
                     }
@@ -168,7 +170,7 @@ impl RenderDevice {
                 uniform.as_ref()
             };
             let bindings = self.bindings.get(pipeline, projection, &textures,
-                &self.samplers, self.frame.0)?;
+                &self.samplers, self.frame.0, transient)?;
             drop(textures);
             for instances in batch.instances.chunks(inputs.max_instances) {
                 let data = self.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;

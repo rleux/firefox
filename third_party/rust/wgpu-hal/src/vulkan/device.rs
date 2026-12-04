@@ -331,6 +331,7 @@ impl super::Device {
             copy_size: desc.copy_extent(),
             identity,
             present_transition: super::PresentTransition::PresentSrc,
+            swapchain_view: None,
         }
     }
 
@@ -1392,16 +1393,27 @@ impl crate::Device for super::Device {
             vk_info = vk_info.push_next(&mut image_view_info);
         }
 
-        let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
-            .map_err(super::map_host_device_oom_and_ioca_err)?;
-
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
-
-        let identity = self.shared.texture_view_identity_factory.next();
-
-        self.counters.texture_views.add(1);
+        let cached = texture.swapchain_view.as_ref().filter(|_| {
+            desc.format == texture.format && desc.dimension == wgt::TextureViewDimension::D2
+                && desc.swizzle == wgt::TextureComponentSwizzle::default()
+                && desc.range.aspect == wgt::TextureAspect::All
+                && desc.range.base_mip_level == 0
+                && desc.range.mip_level_count.is_none_or(|n| n == 1)
+                && desc.range.base_array_layer == 0
+                && desc.range.array_layer_count.is_none_or(|n| n == 1)
+        });
+        let (raw, identity, swapchain_views) = if let Some((views, index)) = cached {
+            let view = views.views[*index];
+            (view.raw, view.identity, Some(views.clone()))
+        } else {
+            let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
+                .map_err(super::map_host_device_oom_and_ioca_err)?;
+            if let Some(label) = desc.label {
+                unsafe { self.shared.set_object_name(raw, label) };
+            }
+            self.counters.texture_views.add(1);
+            (raw, self.shared.texture_view_identity_factory.next(), None)
+        };
 
         Ok(super::TextureView {
             raw_texture: texture.raw,
@@ -1413,12 +1425,14 @@ impl crate::Device for super::Device {
             dimension: desc.dimension,
             texture_identity: texture.identity,
             view_identity: identity,
+            swapchain_views,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
-        unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
-
-        self.counters.texture_views.sub(1);
+        if view.swapchain_views.is_none() {
+            unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
+            self.counters.texture_views.sub(1);
+        }
     }
 
     unsafe fn create_sampler(
