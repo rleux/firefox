@@ -1576,6 +1576,7 @@ impl crate::Device for super::Device {
         // DescriptorSetLayoutBindings and DescriptorBindingFlags, as well as
         // our binding map and our descriptor counts.
         // Note: not bothering with on stack arrays here as it's low frequency
+        let heap = self.shared.wr_heap.get().and_then(|heap| heap.layout(desc.entries));
         let mut vk_bindings = Vec::new();
         let mut binding_flags = Vec::new();
         let mut binding_map = Vec::new();
@@ -1594,7 +1595,7 @@ impl crate::Device for super::Device {
             if partially_bound && entry.count.is_some() {
                 flags |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
             }
-            if entry.count.is_some() {
+            if entry.count.is_some() && heap.is_none() {
                 flags |= vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
             }
 
@@ -1698,7 +1699,7 @@ impl crate::Device for super::Device {
 
         let vk_info = vk::DescriptorSetLayoutCreateInfo::default()
             .bindings(&vk_bindings)
-            .flags(if contains_binding_arrays {
+            .flags(if contains_binding_arrays && heap.is_none() {
                 vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
             } else {
                 vk::DescriptorSetLayoutCreateFlags::empty()
@@ -1721,11 +1722,7 @@ impl crate::Device for super::Device {
         }
 
         let layout = super::BindGroupLayout {
-            heap: self
-                .shared
-                .wr_heap
-                .get()
-                .and_then(|heap| heap.layout(desc.entries)),
+            heap,
             raw,
             desc_count,
             entries: desc.entries.into(),
@@ -1733,17 +1730,19 @@ impl crate::Device for super::Device {
             contains_binding_arrays,
         };
 
-        let result = self
-            .desc_allocator
-            .lock()
-            .register_layout(&self.shared.raw, &layout);
-        if let Err(err) = result {
-            unsafe {
-                self.shared
-                    .raw
-                    .destroy_descriptor_set_layout(layout.raw, None)
-            };
-            return Err(err);
+        if layout.heap.is_none() {
+            let result = self
+                .desc_allocator
+                .lock()
+                .register_layout(&self.shared.raw, &layout);
+            if let Err(err) = result {
+                unsafe {
+                    self.shared
+                        .raw
+                        .destroy_descriptor_set_layout(layout.raw, None)
+                };
+                return Err(err);
+            }
         }
 
         self.counters.bind_group_layouts.add(1);
@@ -1751,9 +1750,11 @@ impl crate::Device for super::Device {
         Ok(layout)
     }
     unsafe fn destroy_bind_group_layout(&self, bg_layout: super::BindGroupLayout) {
-        self.desc_allocator
-            .lock()
-            .unregister_layout(&self.shared.raw, &bg_layout);
+        if bg_layout.heap.is_none() {
+            self.desc_allocator
+                .lock()
+                .unregister_layout(&self.shared.raw, &bg_layout);
+        }
 
         unsafe {
             self.shared

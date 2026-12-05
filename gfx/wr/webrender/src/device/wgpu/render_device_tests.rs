@@ -352,7 +352,7 @@ fn check_indexed_tile_run(descriptor_heap: bool) {
     }).unwrap());
     assert_eq!(owner.descriptor_heap_enabled(), descriptor_heap);
     let mut device = wr::Device {
-        backend: Box::new(RenderDevice::new(owner).unwrap()),
+        backend: Box::new(RenderDevice::new(owner.clone()).unwrap()),
         pending_state: RenderState::default(),
         #[cfg(debug_assertions)]
         pipeline_bound: false,
@@ -392,6 +392,13 @@ fn check_indexed_tile_run(descriptor_heap: bool) {
     device.end_frame();
     assert_eq!(pixels(&mut device, size),
         [0, 0, 255, 255, 127, 128, 0, 255, 127, 128, 0, 255, 255, 255, 0, 255].repeat(2));
+    if descriptor_heap {
+        let stats = owner.raw_device().wr_descriptor_heap_stats().unwrap();
+        if stats.diagnostics_enabled {
+            assert_eq!(stats.heap_draws, 2, "{stats:?}");
+            assert_eq!(stats.legacy_draws, 0, "{stats:?}");
+        }
+    }
     device.deinit();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
@@ -2199,8 +2206,13 @@ fn descriptor_heap_switch_rebinds_indexed_tile_groups_once() {
         validation: true, descriptor_heap: true, ..Default::default()
     }).unwrap());
     assert!(owner.descriptor_heap_enabled());
+    let mut native = RenderDevice::new(owner.clone()).unwrap();
+    native.tiles.pipelines.push((RenderState::default(), DrawPipeline::new(
+        &owner, &super::super::shaders::TILE_SHADER, wgt::TextureFormat::Rgba8Unorm,
+        false, RenderState::default(), wgt::PrimitiveTopology::TriangleList,
+    ).unwrap()));
     let mut device = wr::Device {
-        backend: Box::new(RenderDevice::new(owner.clone()).unwrap()),
+        backend: Box::new(native),
         pending_state: RenderState::default(),
         #[cfg(debug_assertions)]
         pipeline_bound: false,
@@ -2244,6 +2256,70 @@ fn descriptor_heap_switch_rebinds_indexed_tile_groups_once() {
     device.delete_buffer(vertices);
     device.delete_buffer(instances);
     device.delete_texture(red);
+    device.deinit();
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Requires descriptor heaps, diagnostics, descriptor indexing and Vulkan validation"]
+fn descriptor_heap_indexed_tiles_use_full_table_and_projection_cache() {
+    use crate::gpu_types::CompositeInstance;
+
+    super::super::tests::validation_logging();
+    let errors = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let owner = Arc::new(Device::new(&super::super::Options {
+        validation: true, descriptor_heap: true, ..Default::default()
+    }).unwrap());
+    assert!(owner.descriptor_heap_enabled());
+    let mut device = wr::Device {
+        backend: Box::new(RenderDevice::new(owner.clone()).unwrap()),
+        pending_state: RenderState::default(),
+        #[cfg(debug_assertions)]
+        pipeline_bound: false,
+    };
+    assert!(device.supports_indexed_tiles());
+    let size = DeviceIntSize::new(TILE_TEXTURES as i32, 2);
+    device.begin_frame();
+    let mut expected = Vec::new();
+    let textures: Vec<_> = (0..TILE_TEXTURES).map(|i| {
+        let color = [i as u8 * 13, 255 - i as u8 * 11, i as u8 * 7, 255];
+        expected.extend_from_slice(&color);
+        let texture = device.create_texture(
+            ImageBufferKind::Texture2D, ImageFormat::RGBA8, 1, 1, TextureFilter::Nearest, None,
+        );
+        device.upload_texture_immediate(&texture, &color);
+        texture
+    }).collect();
+    device.begin_render_pass(&pass(size));
+    for row in 0..2 {
+        let projection = Transform3D::ortho(
+            -(row as f32), TILE_TEXTURES as f32 - row as f32, 0., 2., -1., 1.,
+        );
+        let tiles: Vec<_> = (0..TILE_TEXTURES).map(|i| {
+            let rect = DeviceRect::from_origin_and_size(
+                DevicePoint::new(i as f32 - row as f32, row as f32), DeviceSize::new(1., 1.),
+            );
+            let mut tile = CompositeInstance::new(
+                rect, rect, api::PremultipliedColorF::WHITE, (false, false), None,
+            );
+            tile.texture_index = i as f32;
+            tile
+        }).collect();
+        device.draw_tile_run(&textures.iter().collect::<Vec<_>>(), &tiles, &projection);
+    }
+    device.end_render_pass(StoreOp::Store);
+    device.end_frame();
+    assert_eq!(pixels(&mut device, size), expected.repeat(2));
+    let stats = owner.raw_device().wr_descriptor_heap_stats().unwrap();
+    assert!(stats.diagnostics_enabled, "Build with descriptor-heap-diagnostics");
+    assert_eq!(stats.heap_draws, 2, "{stats:?}");
+    assert_eq!(stats.legacy_draws, 0, "{stats:?}");
+    assert_eq!(stats.legacy_binds, 0, "{stats:?}");
+    assert_eq!(stats.heap_binds, 1, "The table and projection changes must retain one heap page");
+    for texture in textures {
+        device.delete_texture(texture);
+    }
     device.deinit();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
 }

@@ -112,17 +112,20 @@ pub(crate) fn reflect(source: &str) -> Reflection {
             assert!(map.insert(names[id].to_owned(), interface).is_none());
         }
         if let Some(binding) = decoration.get("Binding") {
-            if decoration.get("DescriptorSet") == Some(&"1") {
+            let set = decoration.get("DescriptorSet").copied();
+            if set == Some("1")
+                || matches!(names.get(id).copied(), Some("tileTextures" | "tileSampler"))
+            {
                 assert_eq!(storage, "UniformConstant");
                 let (kind, args) = &types[ty];
-                match (*binding, *kind) {
-                    ("0", "Array") => {
+                match (set, *binding, *kind) {
+                    (Some("1"), "0", "Array") | (Some("0"), "1", "Array") => {
                         let (image, shape) = &types[args[0]];
                         assert_eq!((*image, types[shape[0]].0), ("Image", "Float"));
                         assert_eq!(&shape[1..], &["2D", "0", "0", "0", "1", "Unknown"]);
                         assert!(result.tile_array_size.replace(constants[args[1]]).is_none());
                     }
-                    ("1", "Sampler") => result.tile_sampler = true,
+                    (Some("1"), "1", "Sampler") | (Some("0"), "2", "Sampler") => result.tile_sampler = true,
                     _ => panic!("Unexpected tile descriptor {binding} {kind}"),
                 }
                 continue;
