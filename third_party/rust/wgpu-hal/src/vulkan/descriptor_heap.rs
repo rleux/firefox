@@ -11,6 +11,7 @@ use wgpu_sync::Mutex;
 
 pub const NAME: &CStr = c"VK_EXT_descriptor_heap";
 const MAX_BINDINGS: usize = 16;
+const MAX_RESOURCES: usize = MAX_BINDINGS + 1;
 const MAX_SLOTS: u32 = 256;
 const MAX_PAGES: usize = 32;
 const HEAP_BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(0x1000_0000);
@@ -468,7 +469,7 @@ impl HeapDevice {
             properties.image_alignment.max(properties.buffer_alignment),
         );
         let sampler_stride = align(properties.sampler_size, properties.sampler_alignment);
-        let resource_block = MAX_BINDINGS as u64 * resource_stride;
+        let resource_block = MAX_RESOURCES as u64 * resource_stride;
         let sampler_block = MAX_BINDINGS as u64 * sampler_stride;
         let slots_per_page = slot_capacity(
             resource_block,
@@ -535,14 +536,28 @@ impl HeapDevice {
         })
     }
     pub fn layout(&self, entries: &[wgt::BindGroupLayoutEntry]) -> Option<Arc<Layout>> {
+        // Standalone array tables retain the ordinary two-group WR layout.
+        if entries.iter().any(|entry| entry.count.is_some())
+            && !entries.first().is_some_and(|entry| matches!(entry.ty,
+                wgt::BindingType::Buffer {
+                    ty: wgt::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(size),
+                } if size.get() == 64))
+        {
+            return None;
+        }
         let mut mappings = Vec::new();
         let mut offsets = Vec::new();
         let mut resources = 0;
         let mut samplers = 0;
         for (expected_binding, entry) in entries.iter().enumerate() {
-            if entry.binding != expected_binding as u32 || entry.count.is_some() {
+            if entry.binding != expected_binding as u32
+                || (entry.count.is_some() && !matches!(entry.ty, wgt::BindingType::Texture { .. }))
+            {
                 return None;
             }
+            let count = entry.count.map_or(1, |n| n.get()) as usize;
             let (sampler, mask) = match entry.ty {
                 wgt::BindingType::Buffer {
                     ty: wgt::BufferBindingType::Uniform,
@@ -565,10 +580,10 @@ impl HeapDevice {
                 (index, self.sampler_stride, self.sampler_block)
             } else {
                 let index = resources;
-                resources += 1;
+                resources += count;
                 (index, self.resource_stride, self.resource_block)
             };
-            if resources > MAX_BINDINGS || samplers > MAX_BINDINGS {
+            if resources > MAX_RESOURCES || samplers > MAX_BINDINGS {
                 return None;
             }
             let offset = index as u64 * stride;
@@ -749,110 +764,100 @@ impl HeapDevice {
         let sampler_base = slot as u64 * self.sampler_block;
         let result = (|| {
             for entry in desc.entries {
-                if entry.count != 1 {
-                    return Err(crate::DeviceError::Unexpected);
-                }
                 let &(_, sampler, relative) = layout
                     .offsets
                     .iter()
                     .find(|value| value.0 == entry.binding)
                     .ok_or(crate::DeviceError::Unexpected)?;
-                let (buffer, base, size) = if sampler {
-                    (&page.samplers, sampler_base, self.properties.sampler_size)
-                } else {
-                    (
-                        &page.resources,
-                        resource_base,
-                        if matches!(
-                            desc.layout
-                                .entries
-                                .iter()
-                                .find(|value| value.binding == entry.binding)
-                                .unwrap()
-                                .ty,
-                            wgt::BindingType::Buffer { .. }
-                        ) {
-                            self.properties.buffer_size
-                        } else {
-                            self.properties.image_size
-                        },
-                    )
-                };
-                let destination = HostRange {
-                    address: unsafe { buffer.mapped.add((base + u64::from(relative)) as usize) }
-                        .cast(),
-                    size: size as usize,
-                };
-                let ty = desc
-                    .layout
-                    .entries
-                    .iter()
+                let expected = desc.layout.entries.iter()
                     .find(|value| value.binding == entry.binding)
-                    .unwrap()
-                    .ty;
-                let code = match ty {
-                    wgt::BindingType::Sampler(_) => unsafe {
-                        (self.write_samplers)(
-                            self.raw.handle(),
-                            1,
-                            &desc.samplers[entry.resource_index as usize].create_info,
-                            &destination,
-                        )
-                    },
-                    wgt::BindingType::Buffer { .. } => {
-                        let source = &desc.buffers[entry.resource_index as usize];
-                        let address = unsafe {
-                            (self.get_address)(
-                                self.raw.handle(),
-                                &vk::BufferDeviceAddressInfo::default().buffer(source.buffer.raw),
-                            )
-                        };
-                        if address == 0 {
-                            return Err(crate::DeviceError::Unexpected);
-                        }
-                        let range = AddressRange {
-                            address: address
-                                .checked_add(source.offset)
-                                .ok_or(crate::DeviceError::Unexpected)?,
-                            size: source.size.get(),
-                        };
-                        let info = ResourceInfo {
-                            s_type: vk::StructureType::from_raw(1000135002),
-                            p_next: ptr::null(),
-                            ty: vk::DescriptorType::UNIFORM_BUFFER,
-                            data: ResourceData { address: &range },
-                        };
-                        unsafe { (self.write_resources)(self.raw.handle(), 1, &info, &destination) }
-                    }
-                    wgt::BindingType::Texture { .. } => {
-                        let source = &desc.textures[entry.resource_index as usize];
-                        let mut usage =
-                            vk::ImageViewUsageCreateInfo::default().usage(source.view.heap_usage);
-                        let mut view = source.view.heap_view;
-                        if !source.view.heap_usage.is_empty() {
-                            view = view.push_next(&mut usage);
-                        }
-                        let image = ImageInfo {
-                            s_type: vk::StructureType::from_raw(1000135001),
-                            p_next: ptr::null(),
-                            view: (&view as *const vk::ImageViewCreateInfo<'_>).cast(),
-                            layout: super::conv::derive_image_layout(
-                                source.usage,
-                                source.view.format,
-                            ),
-                        };
-                        let info = ResourceInfo {
-                            s_type: vk::StructureType::from_raw(1000135002),
-                            p_next: ptr::null(),
-                            ty: vk::DescriptorType::SAMPLED_IMAGE,
-                            data: ResourceData { image: &image },
-                        };
-                        unsafe { (self.write_resources)(self.raw.handle(), 1, &info, &destination) }
-                    }
-                    _ => return Err(crate::DeviceError::Unexpected),
+                    .ok_or(crate::DeviceError::Unexpected)?;
+                if entry.count == 0 || entry.count > expected.count.map_or(1, |n| n.get()) {
+                    return Err(crate::DeviceError::Unexpected);
+                }
+                let ty = expected.ty;
+                let (buffer, base, size, stride) = if sampler {
+                    (&page.samplers, sampler_base, self.properties.sampler_size, self.sampler_stride)
+                } else {
+                    (&page.resources, resource_base,
+                     if matches!(ty, wgt::BindingType::Buffer { .. }) {
+                         self.properties.buffer_size
+                     } else {
+                         self.properties.image_size
+                     }, self.resource_stride)
                 };
-                if code != vk::Result::SUCCESS {
-                    return Err(heap_error(code));
+                for element in 0..entry.count {
+                    let source_index = (entry.resource_index + element) as usize;
+                    let destination = HostRange {
+                        address: unsafe {
+                            buffer.mapped.add((base + u64::from(relative) + u64::from(element) * stride) as usize)
+                        }.cast(),
+                        size: size as usize,
+                    };
+                    let code = match ty {
+                        wgt::BindingType::Sampler(_) => unsafe {
+                            (self.write_samplers)(
+                                self.raw.handle(),
+                                1,
+                                &desc.samplers[source_index].create_info,
+                                &destination,
+                            )
+                        },
+                        wgt::BindingType::Buffer { .. } => {
+                            let source = &desc.buffers[source_index];
+                            let address = unsafe {
+                                (self.get_address)(
+                                    self.raw.handle(),
+                                    &vk::BufferDeviceAddressInfo::default().buffer(source.buffer.raw),
+                                )
+                            };
+                            if address == 0 {
+                                return Err(crate::DeviceError::Unexpected);
+                            }
+                            let range = AddressRange {
+                                address: address
+                                    .checked_add(source.offset)
+                                    .ok_or(crate::DeviceError::Unexpected)?,
+                                size: source.size.get(),
+                            };
+                            let info = ResourceInfo {
+                                s_type: vk::StructureType::from_raw(1000135002),
+                                p_next: ptr::null(),
+                                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                                data: ResourceData { address: &range },
+                            };
+                            unsafe { (self.write_resources)(self.raw.handle(), 1, &info, &destination) }
+                        }
+                        wgt::BindingType::Texture { .. } => {
+                            let source = &desc.textures[source_index];
+                            let mut usage =
+                                vk::ImageViewUsageCreateInfo::default().usage(source.view.heap_usage);
+                            let mut view = source.view.heap_view;
+                            if !source.view.heap_usage.is_empty() {
+                                view = view.push_next(&mut usage);
+                            }
+                            let image = ImageInfo {
+                                s_type: vk::StructureType::from_raw(1000135001),
+                                p_next: ptr::null(),
+                                view: (&view as *const vk::ImageViewCreateInfo<'_>).cast(),
+                                layout: super::conv::derive_image_layout(
+                                    source.usage,
+                                    source.view.format,
+                                ),
+                            };
+                            let info = ResourceInfo {
+                                s_type: vk::StructureType::from_raw(1000135002),
+                                p_next: ptr::null(),
+                                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                                data: ResourceData { image: &image },
+                            };
+                            unsafe { (self.write_resources)(self.raw.handle(), 1, &info, &destination) }
+                        }
+                        _ => return Err(crate::DeviceError::Unexpected),
+                    };
+                    if code != vk::Result::SUCCESS {
+                        return Err(heap_error(code));
+                    }
                 }
             }
             Ok(Binding {
@@ -988,11 +993,11 @@ mod capacity_tests {
     #[test]
     fn intel_and_nvidia_heap_limits() {
         // Intel Xe: resource stride64 and sampler stride32, no reserved tails.
-        let intel_resources = slot_capacity(16 * 64, 0, 64, 67_108_864);
+        let intel_resources = slot_capacity(MAX_RESOURCES as u64 * 64, 0, 64, 67_108_864);
         let intel_samplers = slot_capacity(16 * 32, 0, 64, 3_221_221_376);
         assert_eq!(intel_resources.min(intel_samplers), 256);
         // NVIDIA: resource stride32, sampler stride32; sampler tail consumes one slot.
-        let nvidia_resources = slot_capacity(16 * 32, 96_768, 64, 33_554_432);
+        let nvidia_resources = slot_capacity(MAX_RESOURCES as u64 * 32, 96_768, 64, 33_554_432);
         let nvidia_samplers = slot_capacity(16 * 32, 512, 32, 131_072);
         assert_eq!(nvidia_resources.min(nvidia_samplers), 255);
         check_capacity(16 * 32, 512, 32, 131_072, 255);

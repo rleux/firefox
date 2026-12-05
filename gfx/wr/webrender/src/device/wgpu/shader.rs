@@ -56,7 +56,7 @@ pub(super) fn draw_vertex_descriptor(
         "cs_border_segment" | "cs_border_solid" => &desc::BORDER,
         "cs_svg_filter_node" => &desc::SVG_FILTER_NODE,
         "ps_quad_mask" => &desc::MASK,
-        "composite" | "indexed_tile" => &desc::COMPOSITE,
+        "composite" | "indexed_tile" | "indexed_tile_heap" => &desc::COMPOSITE,
         "ps_clear" => &desc::CLEAR,
         "ps_copy" => &desc::COPY,
         "ps_path_tile" | "ps_text_run" | "ps_split_composite" | "ps_quad_textured"
@@ -191,17 +191,11 @@ fn create_layouts(owner: &Device, artifact: &ShaderArtifact) -> Result<ShaderLay
         });
     }
     entries.sort_by_key(|entry| entry.binding);
-    let bindings =
-        owner
-            .device
-            .create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
-                label: Some("WR draw bindings".into()),
-                entries: Cow::Owned(entries),
-            });
-    let tile_textures = if artifact.name == "indexed_tile" {
-        let entries = [
+    let heap_tiles = artifact.name == "indexed_tile_heap";
+    let tile_entries = if artifact.name == "indexed_tile" || heap_tiles {
+        let tile_entries = [
             wgt::BindGroupLayoutEntry {
-                binding: 0,
+                binding: u32::from(heap_tiles),
                 visibility: wgt::ShaderStages::FRAGMENT,
                 ty: wgt::BindingType::Texture {
                     sample_type: wgt::TextureSampleType::Float { filterable: true },
@@ -211,16 +205,33 @@ fn create_layouts(owner: &Device, artifact: &ShaderArtifact) -> Result<ShaderLay
                 count: std::num::NonZeroU32::new(crate::device::TILE_TEXTURES as u32),
             },
             wgt::BindGroupLayoutEntry {
-                binding: 1,
+                binding: 1 + u32::from(heap_tiles),
                 visibility: wgt::ShaderStages::FRAGMENT,
                 ty: wgt::BindingType::Sampler(wgt::SamplerBindingType::Filtering),
                 count: None,
             },
         ];
-        Some(owner.device.create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
-            label: Some("WR tile textures".into()),
-            entries: Cow::Borrowed(&entries),
-        }))
+        Some(tile_entries)
+    } else {
+        None
+    };
+    if heap_tiles {
+        entries.extend_from_slice(tile_entries.as_ref().unwrap());
+    }
+    let bindings =
+        owner
+            .device
+            .create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
+                label: Some("WR draw bindings".into()),
+                entries: Cow::Owned(entries),
+            });
+    let tile_textures = if !heap_tiles {
+        tile_entries.map(|entries| owner.device.create_bind_group_layout(
+            &core::binding_model::BindGroupLayoutDescriptor {
+                label: Some("WR tile textures".into()),
+                entries: Cow::Borrowed(&entries),
+            },
+        ))
     } else {
         None
     };

@@ -452,6 +452,23 @@ fn indexed_tile_shader(res: &Path, out: &Path, compiler: Compiler) -> io::Result
     for binary in &binaries {
         fs::read(binary)?.hash(&mut hash);
     }
+    let heap_source = out.join("indexed_tile_heap.frag");
+    let source = fs::read_to_string(&stages[1])?;
+    assert!(source.contains("set = 1, binding = 0") && source.contains("set = 1, binding = 1"));
+    fs::write(&heap_source, source
+        .replace("set = 1, binding = 0", "set = 0, binding = 1")
+        .replace("set = 1, binding = 1", "set = 0, binding = 2"))?;
+    let heap_binary = out.join("indexed_tile_heap.frag.spv");
+    compiler.compile(&heap_source, &heap_binary)?;
+    compiler.link(&[stages[0].clone(), heap_source], out)?;
+    let heap_fragment = compiler.reflect(&heap_binary)?;
+    assert_eq!(heap_fragment.tile_array_size, fragment.tile_array_size);
+    assert!(heap_fragment.tile_sampler && heap_fragment.textures.is_empty()
+        && heap_fragment.storage_buffers.is_empty() && heap_fragment.samplers.is_empty());
+    assert_eq!(vertex.outputs, heap_fragment.inputs);
+    let mut heap_hash = DefaultHasher::new();
+    fs::read(&binaries[0])?.hash(&mut heap_hash);
+    fs::read(&heap_binary)?.hash(&mut heap_hash);
     Ok(format!(r#"
 pub const TILE_ARRAY_SIZE: usize = {count};
 pub static TILE_SHADER: ShaderArtifact = ShaderArtifact {{
@@ -459,7 +476,12 @@ pub static TILE_SHADER: ShaderArtifact = ShaderArtifact {{
     varying_locations: 2, vertex: include_bytes!({vert:?}), fragment: include_bytes!({frag:?}),
     textures: &[], storage_buffers: &[], buffer_tables: false, digest: {digest}
 }};
+pub static TILE_HEAP_SHADER: ShaderArtifact = ShaderArtifact {{
+    name: "indexed_tile_heap", fragment: include_bytes!({heap_frag:?}), digest: {heap_digest},
+    ..TILE_SHADER
+}};
 "#, count = fragment.tile_array_size.unwrap(), inputs = inputs.join(","),
         vert = fs::canonicalize(&binaries[0])?, frag = fs::canonicalize(&binaries[1])?,
-        digest = hash.finish()))
+        digest = hash.finish(), heap_frag = fs::canonicalize(heap_binary)?,
+        heap_digest = heap_hash.finish()))
 }

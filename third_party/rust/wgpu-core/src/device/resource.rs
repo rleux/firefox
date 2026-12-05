@@ -3392,7 +3392,19 @@ impl Device {
             .map_err(CreateBindGroupLayoutError::TooManyBindings)?;
 
         // Validate that binding arrays don't conflict with dynamic offsets.
-        count_validator.validate_binding_arrays()?;
+        if let Err(error) = count_validator.validate_binding_arrays() {
+            // Private WR heaps do not use UPDATE_AFTER_BIND descriptor sets.
+            #[cfg(vulkan)]
+            let heap_uniform_array = matches!(error,
+                CreateBindGroupLayoutError::ContainsBothBindingArrayAndUniformBuffer)
+                && self.raw().as_any().downcast_ref::<hal::vulkan::Device>()
+                    .is_some_and(|device| device.wr_descriptor_heap_enabled());
+            #[cfg(not(vulkan))]
+            let heap_uniform_array = false;
+            if !heap_uniform_array {
+                return Err(error);
+            }
+        }
 
         let raw = unsafe { self.raw().create_bind_group_layout(&hal_desc) }
             .map_err(|e| self.handle_hal_error(e))?;
