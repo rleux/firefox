@@ -547,3 +547,67 @@ fn existing_shared_context_without_heap_features_keeps_sharing() {
     first.check().unwrap();
     assert_eq!(tests::VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Requires descriptor heaps, shared WebGPU and Vulkan validation"]
+fn shared_webgpu_keeps_uniform_array_validation_with_wr_heaps() {
+    tests::validation_logging();
+    let validation_errors = tests::VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let owner = Device::new(&Options {
+        validation: true, shared_webgpu: true, descriptor_heap: true, ..Default::default()
+    }).unwrap();
+    let context = owner.shared.as_ref().unwrap();
+    let (producer, _queue) = context.open(&owner.adapter, &core::device::DeviceDescriptor {
+        required_features: wgt::Features::TEXTURE_BINDING_ARRAY,
+        required_limits: owner.adapter.limits(),
+        ..Default::default()
+    }).unwrap();
+    let raw = unsafe { producer.clone().as_hal::<hal::api::Vulkan>() }.unwrap();
+    assert!(!raw.wr_descriptor_heap_enabled());
+    assert!(owner.descriptor_heap_enabled());
+    let errors = Arc::new(AtomicUsize::new(0));
+    let observed = errors.clone();
+    producer.on_uncaptured_error(Arc::new(move |error: wgt::error::Error| {
+        assert!(error.to_string().contains(
+            "Bind groups may not contain both a binding array and a uniform buffer"
+        ), "{}", error);
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    let mut entries = [
+        wgt::BindGroupLayoutEntry {
+            binding: 0, visibility: wgt::ShaderStages::VERTEX,
+            ty: wgt::BindingType::Buffer {
+                ty: wgt::BufferBindingType::Uniform, has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(64),
+            }, count: None,
+        },
+        wgt::BindGroupLayoutEntry {
+            binding: 1, visibility: wgt::ShaderStages::FRAGMENT,
+            ty: wgt::BindingType::Texture {
+                sample_type: wgt::TextureSampleType::Float { filterable: true },
+                view_dimension: wgt::TextureViewDimension::D2, multisampled: false,
+            }, count: std::num::NonZeroU32::new(crate::device::TILE_TEXTURES as u32),
+        },
+        wgt::BindGroupLayoutEntry {
+            binding: 2, visibility: wgt::ShaderStages::FRAGMENT,
+            ty: wgt::BindingType::Sampler(wgt::SamplerBindingType::Filtering), count: None,
+        },
+    ];
+    let _invalid = producer.create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
+        label: None, entries: std::borrow::Cow::Borrowed(&entries),
+    });
+    assert_eq!(errors.load(Ordering::Relaxed), 1);
+    let _valid = owner.device.create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
+        label: None, entries: std::borrow::Cow::Borrowed(&entries),
+    });
+    owner.check().unwrap();
+    if let wgt::BindingType::Buffer { ref mut has_dynamic_offset, .. } = entries[0].ty {
+        *has_dynamic_offset = true;
+    }
+    let _invalid_dynamic = owner.device.create_bind_group_layout(&core::binding_model::BindGroupLayoutDescriptor {
+        label: None, entries: std::borrow::Cow::Borrowed(&entries),
+    });
+    assert!(owner.check().unwrap_err().to_string().contains("dynamically offset buffer"));
+    assert_eq!(tests::VALIDATION_ERRORS.load(Ordering::Relaxed), validation_errors);
+}
