@@ -128,6 +128,9 @@ impl super::CommandEncoder {
                             self.wr_heap_counts[1] += 1;
                         }
                     }
+                } else {
+                    // Core rebinds the suffix from the first incompatible layout.
+                    break;
                 }
             }
         }
