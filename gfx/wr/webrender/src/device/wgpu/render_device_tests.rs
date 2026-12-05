@@ -2186,3 +2186,64 @@ fn check_descriptor_heap_mixed_mode_pixels(descriptor_heap: bool, shared_webgpu:
     GpuBackend::deinit(&mut native);
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Requires descriptor heaps, diagnostics, descriptor indexing and Vulkan validation"]
+fn descriptor_heap_switch_rebinds_indexed_tile_groups_once() {
+    use crate::gpu_types::CompositeInstance;
+
+    super::super::tests::validation_logging();
+    let errors = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let owner = Arc::new(Device::new(&super::super::Options {
+        validation: true, descriptor_heap: true, ..Default::default()
+    }).unwrap());
+    assert!(owner.descriptor_heap_enabled());
+    let mut device = wr::Device {
+        backend: Box::new(RenderDevice::new(owner.clone()).unwrap()),
+        pending_state: RenderState::default(),
+        #[cfg(debug_assertions)]
+        pipeline_bound: false,
+    };
+    assert!(device.supports_indexed_tiles());
+    let size = DeviceIntSize::new(4, 2);
+    let projection = Transform3D::ortho(0., 4., 0., 2., -1., 1.);
+    device.begin_frame();
+    let red = device.create_texture(
+        ImageBufferKind::Texture2D, ImageFormat::RGBA8, 1, 1, TextureFilter::Nearest, None,
+    );
+    device.upload_texture_immediate(&red, &[255, 0, 0, 255]);
+    let program = device.create_program_linked("ps_clear", &[], &desc::CLEAR, &[]).unwrap();
+    let vertices = device.create_buffer(BufferKind::Vertex);
+    let mut instances = device.create_buffer(BufferKind::Vertex);
+    let array = device.create_vertex_array(&desc::CLEAR, &vertices, Some(&instances), None, 1);
+    device.write_buffer(&mut instances, &[0f32, 0., 2., 2., 0., 0., 1., 1.], VertexUsageHint::Stream);
+    device.bind_vertex_array(&array);
+    let rect = DeviceRect::from_size(size.to_f32());
+    let tile = CompositeInstance::new(rect, rect, api::PremultipliedColorF::WHITE, (false, false), None);
+    device.begin_render_pass(&pass(size));
+    device.draw_tile_run(&[&red], &[tile.clone()], &projection);
+    device.bind_program(&program);
+    device.set_uniforms(&program, &projection);
+    device.draw_indexed_triangles_instanced_u16(6, 1);
+    device.set_scissor(Some(DeviceIntRect::from_origin_and_size(
+        DeviceIntPoint::new(2, 0), DeviceIntSize::new(2, 2),
+    ).cast_unit()));
+    device.draw_tile_run(&[&red], &[tile], &projection);
+    device.end_render_pass(StoreOp::Store);
+    device.end_frame();
+    assert_eq!(pixels(&mut device, size),
+        [0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255].repeat(2));
+    let stats = owner.raw_device().wr_descriptor_heap_stats().unwrap();
+    assert!(stats.diagnostics_enabled, "Build with descriptor-heap-diagnostics");
+    assert_eq!(stats.heap_draws, 1, "{stats:?}");
+    assert_eq!(stats.legacy_draws, 2, "{stats:?}");
+    assert_eq!(stats.legacy_binds, 4, "Each indexed-tile draw binds two groups: {stats:?}");
+    device.delete_program(program);
+    device.delete_vertex_array(array);
+    device.delete_buffer(vertices);
+    device.delete_buffer(instances);
+    device.delete_texture(red);
+    device.deinit();
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
+}
