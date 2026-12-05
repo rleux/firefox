@@ -8485,6 +8485,12 @@
   mirror: once
   rust: true
 
+# Enable descriptor heaps on the Vulkan WebRender wrapper. Requires a restart.
+- name: gfx.webrender.vulkan.descriptor_heap
+  type: bool
+  value: false
+  mirror: once
+
 # Share the Vulkan native device with WebGPU. Requires a restart.
 - name: gfx.webrender.vulkan.shared-webgpu
   type: bool

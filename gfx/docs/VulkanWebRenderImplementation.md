@@ -42,6 +42,19 @@ these thresholds only to its shared-WebGPU instance path;
 ordinary WR instances keep the default policy. Native out-of-memory and device-loss
 errors continue through ordinary error handling and recovery.
 
+### Descriptor heap prototype
+
+The default-off startup preference `gfx.webrender.vulkan.descriptor_heap` requests
+experimental descriptor heaps on supported Linux Vulkan WR devices.
+The parent latches it through `gfxVars`; replacement GPU processes inherit the
+same browser-startup choice. Changing the preference requires a browser restart.
+Gecko forwards it through `WrVulkanConfig` to WR's explicit `Options.descriptor_heap`;
+standalone native tests use that option directly. Shared-WebGPU contexts retain
+ordinary descriptors for WebGPU wrappers; only the trusted WR wrapper enables heaps.
+An existing context without heap features keeps ordinary descriptors.
+Indexed tile batches retain their two-group descriptor-indexing layout; compatible
+single-group draws use heaps. Projection buffers keep WR's existing immutable cache.
+
 ### Shared WebGPU native device
 
 The default-off startup preference `gfx.webrender.vulkan.shared-webgpu` requests

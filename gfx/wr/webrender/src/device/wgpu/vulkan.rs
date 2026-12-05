@@ -148,6 +148,10 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
     } else {
         wgt::Features::empty()
     };
+    let descriptor_heap = options.descriptor_heap;
+    if descriptor_heap && !cfg!(target_os = "linux") {
+        return Err("WR descriptor heap prototype currently supports Linux only".into());
+    }
     let mut desc = core::device::DeviceDescriptor {
         label: Some("WebRender Vulkan".into()),
         memory_hints: wgt::MemoryHints::MemoryUsage,
@@ -173,7 +177,10 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
         .map_err(|error| format!("Validating Vulkan device: {error}"))?;
     #[cfg(feature = "shared-webgpu")]
     if let Some(shared) = shared {
-        let (device, queue) = shared.open(&adapter, &desc).map_err(|e| e.to_string())?;
+        // SAFETY: Only WR records commands on this wrapper. Its heap path uses
+        // the private single-group render layouts and precompiled shader catalog.
+        let (device, queue) = unsafe { shared.open_for_webrender(&adapter, &desc, descriptor_heap) }
+            .map_err(|e| e.to_string())?;
         return Ok(Opened {
             instance,
             surface,
@@ -188,6 +195,18 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
     let callback = external_extensions(&raw_adapter);
     #[cfg(not(target_os = "linux"))]
     let callback = None;
+    let mut heap_features = if descriptor_heap {
+        Some(
+            hal::vulkan::descriptor_heap::DeviceFeatures::new(&raw_adapter)
+                .map_err(|error| format!("Preparing WR descriptor heap features: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let callback = match heap_features.as_mut() {
+        Some(features) => Some(features.callback(callback)),
+        None => callback,
+    };
     // Validate first, then use the same features, limits and physical device for HAL and core.
     let native_features = if options.shared_webgpu && cfg!(feature = "shared-webgpu") {
         desc.required_features
@@ -209,18 +228,33 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
         )
     }
     .map_err(|error| format!("Opening Vulkan device: {error}"))?;
+    if descriptor_heap && !(options.shared_webgpu && cfg!(feature = "shared-webgpu")) {
+        unsafe { open.device.enable_wr_descriptor_heap() }
+            .map_err(|error| format!("Enabling WR descriptor heap: {error}"))?;
+        log::info!("Private WR descriptor heap prototype enabled");
+    }
     let (device, queue) = unsafe { adapter.create_device_and_queue_from_hal(open.into(), &desc) }
         .map_err(|error| format!("Creating core Vulkan device: {error}"))?;
     drop(raw_adapter);
     #[cfg(feature = "shared-webgpu")]
     if options.shared_webgpu {
-        let context = Arc::new(wgpu_shared::NativeContext::new(
-            instance.clone(),
-            adapter.clone(),
-            device,
-            queue,
-        ));
-        let (device, queue) = context.open(&adapter, &desc).map_err(|e| e.to_string())?;
+        let context = Arc::new(if descriptor_heap {
+            // The native device was opened with DeviceFeatures::callback above.
+            unsafe {
+                wgpu_shared::NativeContext::new_with_wr_descriptor_heap(
+                    instance.clone(),
+                    adapter.clone(),
+                    device,
+                    queue,
+                )
+            }
+        } else {
+            wgpu_shared::NativeContext::new(instance.clone(), adapter.clone(), device, queue)
+        });
+        // SAFETY: Only WR records commands on this wrapper. Its heap path uses
+        // the private single-group render layouts and precompiled shader catalog.
+        let (device, queue) = unsafe { context.open_for_webrender(&adapter, &desc, descriptor_heap) }
+            .map_err(|e| e.to_string())?;
         context.publish().map_err(str::to_owned)?;
         log::info!(
             "Shared Vulkan native context active on {}",
