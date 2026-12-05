@@ -180,7 +180,8 @@ pub struct PhysicalDeviceFeatures {
     ///
     /// [`Instance::expose_adapter`]: super::Instance::expose_adapter
     /// [`Features::EXPERIMENTAL_RAY_QUERY`]: wgt::Features::EXPERIMENTAL_RAY_QUERY
-    buffer_device_address: Option<vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR<'static>>,
+    pub(super) buffer_device_address:
+        Option<vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR<'static>>,
 
     /// Features provided by `VK_KHR_ray_query`,
     ///
@@ -3351,6 +3352,7 @@ impl super::Adapter {
             empty_descriptor_set_layout,
             #[cfg(windows)]
             dxgi_interop: wgpu_sync::OnceCell::new(),
+            wr_heap: wgpu_sync::OnceCell::new(),
         });
 
         let relay_semaphores = super::RelaySemaphores::new(&shared)?;
