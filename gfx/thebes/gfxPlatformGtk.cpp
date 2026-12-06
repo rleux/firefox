@@ -304,9 +304,9 @@ void gfxPlatformGtk::InitHDRConfig() {
 void gfxPlatformGtk::InitPlatformGPUProcessPrefs() {
   FeatureState& feature = gfxConfig::GetFeature(Feature::GPU_PROCESS);
 
-  // GPU process also needs WEBRENDER_COMPOSITOR but we configure that
-  // together with HDR setup at InitHDRConfig().
-  if (!RequiresWaylandAndDmabuf(feature)) {
+  // The Wayland GPU process also needs WEBRENDER_COMPOSITOR, configured
+  // together with HDR in InitHDRConfig(). X11 uses its existing compositor path.
+  if (!GdkIsX11Display() && !RequiresWaylandAndDmabuf(feature)) {
     return;
   }
 
