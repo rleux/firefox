@@ -1287,6 +1287,7 @@ struct TempTextureViewKey {
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset for reused encoders in `begin_encoding`.
 pub struct CommandEncoder {
+    viewport_scissor: command::ViewportScissorState,
     // Drop this reference before the device, after Drop has freed the command pool.
     wr_heap_device: Option<Arc<descriptor_heap::HeapDevice>>,
     wr_groups: [descriptor_heap::GroupState; crate::MAX_BIND_GROUPS],
@@ -1379,6 +1380,8 @@ impl CommandEncoder {
     ///
     /// - The command buffer handle must not be manually destroyed
     pub unsafe fn raw_handle(&self) -> vk::CommandBuffer {
+        // Native callers can change dynamic state without going through HAL.
+        self.viewport_scissor.external.store(true, core::sync::atomic::Ordering::Relaxed);
         self.active
     }
 }

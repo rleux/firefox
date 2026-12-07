@@ -3107,6 +3107,11 @@ impl Renderer {
             // of the whole target is the pass's load op; one restricted to the
             // dirty rect is issued once the pass has begun.
             let full_clear = scissor_rect.is_none();
+            let depth_load = if full_clear {
+                self.device.scratch_depth_load_op()
+            } else {
+                LoadOp::DontCare
+            };
             self.device.begin_render_pass(&RenderPassDescriptor {
                 target: draw_target,
                 render_area: Some(target.dirty_rect),
@@ -3114,7 +3119,7 @@ impl Renderer {
                     Some(color) if full_clear => LoadOp::Clear(color),
                     _ => LoadOp::DontCare,
                 },
-                depth_load: if full_clear { LoadOp::Clear(1.0) } else { LoadOp::DontCare },
+                depth_load,
             });
 
             self.device.set_depth_write(true);

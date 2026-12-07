@@ -1535,6 +1535,7 @@ impl crate::Device for super::Device {
         self.counters.command_encoders.add(1);
 
         Ok(super::CommandEncoder {
+            viewport_scissor: Default::default(),
             wr_heap_device: self.shared.wr_heap.get().cloned(),
             wr_groups: core::array::from_fn(|_| super::descriptor_heap::GroupState::default()),
             wr_heap_mode: false,

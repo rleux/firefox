@@ -215,6 +215,9 @@ pub trait GpuBackend {
     /// no scissor.
     fn begin_render_pass(&mut self, desc: &RenderPassDescriptor);
 
+    /// Starts scratch depth at 1.0; its old contents, including outside render_area, are unused.
+    fn scratch_depth_load_op(&self) -> LoadOp<f32> { LoadOp::Clear(1.0) }
+
     /// Ends the current render pass. `depth_store` says whether the depth
     /// attachment's contents are needed afterwards; the color attachment is
     /// always stored.

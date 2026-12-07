@@ -969,6 +969,9 @@ impl RenderDevice {
             ..Default::default()
         });
         pass.native = Some(native);
+        // Core/HAL initialize these to the attachment extent for every native pass.
+        pass.state.viewport_set = pass.viewport == full;
+        pass.state.scissor = Some(full);
         pass.started = true;
         if let Some(clear) = initial_clear {
             Self::record_clear(&mut pass, clear);

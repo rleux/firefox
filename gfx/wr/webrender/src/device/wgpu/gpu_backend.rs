@@ -101,6 +101,11 @@ impl crate::renderer::primitive_pass::PrimitivePassEncoder for RenderDevice {
 }
 
 impl wr::GpuBackend for RenderDevice {
+    fn scratch_depth_load_op(&self) -> wr::LoadOp<f32> {
+        // DontCare initializes the whole depth attachment to 1 without a preserving LOAD.
+        wr::LoadOp::DontCare
+    }
+
     fn primitive_pass_encoder(&mut self) -> Option<&mut dyn crate::renderer::primitive_pass::PrimitivePassEncoder> {
         Some(self)
     }

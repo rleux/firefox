@@ -4,6 +4,20 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
+#[derive(Default)]
+pub(super) struct ViewportScissorState {
+    viewport: Option<[u32; 6]>,
+    scissor: Option<(i32, i32, u32, u32)>,
+    pub(super) external: core::sync::atomic::AtomicBool,
+}
+
+impl ViewportScissorState {
+    fn invalidate(&mut self) {
+        self.viewport = None;
+        self.scissor = None;
+    }
+}
+
 const ALLOCATION_GRANULARITY: u32 = 16;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
@@ -79,6 +93,27 @@ impl super::Texture {
 }
 
 impl super::CommandEncoder {
+    unsafe fn set_cached_viewport(&mut self, viewport: vk::Viewport) {
+        let key = [viewport.x, viewport.y, viewport.width, viewport.height,
+            viewport.min_depth, viewport.max_depth].map(f32::to_bits);
+        if !self.viewport_scissor.external.load(core::sync::atomic::Ordering::Relaxed)
+            && self.viewport_scissor.viewport == Some(key) {
+            return;
+        }
+        unsafe { self.device.raw.cmd_set_viewport(self.active, 0, &[viewport]); }
+        self.viewport_scissor.viewport = Some(key);
+    }
+
+    unsafe fn set_cached_scissor(&mut self, scissor: vk::Rect2D) {
+        let key = (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height);
+        if !self.viewport_scissor.external.load(core::sync::atomic::Ordering::Relaxed)
+            && self.viewport_scissor.scissor == Some(key) {
+            return;
+        }
+        unsafe { self.device.raw.cmd_set_scissor(self.active, 0, &[scissor]); }
+        self.viewport_scissor.scissor = Some(key);
+    }
+
     unsafe fn bind_wr_heap(&mut self, binding: super::descriptor_heap::Binding) {
         let key = binding.page_key();
         let rebind = self.wr_bound_page != Some(key);
@@ -209,6 +244,7 @@ impl super::CommandEncoder {
             };
         }
         let primary = mem::replace(&mut self.active, bundle.raw);
+        self.viewport_scissor.invalidate();
         unsafe { self.restore_bundle_dynamic_state(key) };
         Ok(Some((bundle, primary)))
     }
@@ -225,6 +261,7 @@ impl super::CommandEncoder {
     ) -> Result<(), crate::DeviceError> {
         debug_assert_eq!(self.active, bundle.raw);
         self.active = primary;
+        self.viewport_scissor.invalidate();
         if successful {
             unsafe { self.device.raw.end_command_buffer(bundle.raw) }
                 .map_err(super::map_host_device_oom_and_lost_err)?;
@@ -252,6 +289,7 @@ impl super::CommandEncoder {
                 .raw
                 .cmd_execute_commands(self.active, &[bundle.raw]);
             // Vulkan makes primary state undefined after executing secondary commands.
+            self.viewport_scissor.invalidate();
             self.restore_bundle_dynamic_state(bundle.key);
         }
         true
@@ -404,6 +442,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         // Reset some state in case the last renderpass was never ended.
+        self.viewport_scissor = ViewportScissorState::default();
         self.rpass_debug_marker_active = false;
         self.end_of_pass_timer_query = None;
         self.render_bundle_key = None;
@@ -1261,12 +1300,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         unsafe {
-            self.device
-                .raw
-                .cmd_set_viewport(self.active, 0, &vk_viewports);
-            self.device
-                .raw
-                .cmd_set_scissor(self.active, 0, &[render_area]);
+            self.set_cached_viewport(vk_viewports[0]);
+            self.set_cached_scissor(render_area);
             self.device.raw.cmd_begin_render_pass(
                 self.active,
                 &vk_info,
@@ -1481,9 +1516,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .map(f32::to_bits);
         }
         unsafe {
-            self.device
-                .raw
-                .cmd_set_viewport(self.active, 0, &vk_viewports)
+            self.set_cached_viewport(vk_viewports[0]);
         };
     }
     unsafe fn set_scissor_rect(&mut self, rect: &crate::Rect<u32>) {
@@ -1501,9 +1534,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             key.scissor = [rect.x, rect.y, rect.w, rect.h];
         }
         unsafe {
-            self.device
-                .raw
-                .cmd_set_scissor(self.active, 0, &vk_scissors)
+            self.set_cached_scissor(vk_scissors[0]);
         };
     }
     unsafe fn set_stencil_reference(&mut self, value: u32) {
