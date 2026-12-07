@@ -702,6 +702,16 @@ fn native_backend_caches_only_identical_draw_bindings_across_frames() {
 #[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
 fn native_backend_partial_clear_preserves_atlas_and_writes_requested_depth() {
+    check_partial_clear(false);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn native_backend_scratch_depth_preserves_partial_color_and_clears_depth() {
+    check_partial_clear(true);
+}
+
+fn check_partial_clear(scratch_depth: bool) {
     let owner = Arc::new(device());
     let mut native = RenderDevice::new(owner.clone()).unwrap();
     native.begin_frame().unwrap();
@@ -727,7 +737,12 @@ fn native_backend_partial_clear_preserves_atlas_and_writes_requested_depth() {
             depth_load: LoadOp::Clear(0.75),
         })
         .unwrap();
-    native.end_render_pass(StoreOp::Store).unwrap();
+    native.end_render_pass(if scratch_depth { StoreOp::Discard } else { StoreOp::Store }).unwrap();
+    let depth_load = if scratch_depth {
+        wr::GpuBackend::scratch_depth_load_op(&native)
+    } else {
+        LoadOp::Clear(0.25)
+    };
     native
         .begin_render_pass(&RenderPassDescriptor {
             target: DrawTarget::from_texture(&texture, true),
@@ -736,7 +751,7 @@ fn native_backend_partial_clear_preserves_atlas_and_writes_requested_depth() {
                 DeviceIntSize::new(2, 1),
             )),
             color_load: LoadOp::Clear([1., 0., 0., 1.]),
-            depth_load: LoadOp::Clear(0.25),
+            depth_load,
         })
         .unwrap();
     native.end_render_pass(StoreOp::Store).unwrap();
@@ -797,7 +812,8 @@ fn native_backend_partial_clear_preserves_atlas_and_writes_requested_depth() {
         .iter()
         .map(|&i| f32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()))
         .collect();
-    assert_eq!(values, [0.75, 0.25, 0.25, 0.75, 0.75, 0.75, 0.75, 0.75]);
+    assert_eq!(values, if scratch_depth { [1.0; 8] }
+        else { [0.75, 0.25, 0.25, 0.75, 0.75, 0.75, 0.75, 0.75] });
     native.textures.delete(&mut texture).unwrap();
     native.end_frame().unwrap();
 }
@@ -2320,6 +2336,67 @@ fn descriptor_heap_indexed_tiles_use_full_table_and_projection_cache() {
     for texture in textures {
         device.delete_texture(texture);
     }
+    device.deinit();
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn native_backend_pass_defaults_reset_scissor_and_keep_cropped_viewport() {
+    let mut device = backend();
+    let errors = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let size = DeviceIntSize::new(4, 2);
+    device.begin_frame();
+    let program = device.create_program_linked("ps_clear", &[], &desc::CLEAR, &[]).unwrap();
+    let vertices = device.create_buffer(BufferKind::Vertex);
+    let mut instances = device.create_buffer(BufferKind::Vertex);
+    let array = device.create_vertex_array(&desc::CLEAR, &vertices, Some(&instances), None, 1);
+    device.bind_vertex_array(&array);
+    device.begin_render_pass(&pass(size));
+    device.bind_program(&program);
+    device.set_uniforms(&program, &Transform3D::ortho(0., 4., 0., 2., -1., 1.));
+    device.write_buffer(&mut instances, &[0f32, 0., 4., 2., 1., 0., 0., 1.], VertexUsageHint::Stream);
+    device.set_scissor(Some(DeviceIntRect::from_size(DeviceIntSize::new(1, 1)).cast_unit()));
+    device.draw_indexed_triangles_instanced_u16(6, 1);
+    device.end_render_pass(StoreOp::Store);
+    let mut desc = pass(size);
+    desc.color_load = LoadOp::Load;
+    device.begin_render_pass(&desc);
+    device.bind_program(&program);
+    device.write_buffer(&mut instances, &[0f32, 0., 4., 2., 0., 1., 0., 1.], VertexUsageHint::Stream);
+    device.draw_indexed_triangles_instanced_u16(6, 1);
+    device.end_render_pass(StoreOp::Store);
+    desc.target = DrawTarget::Default {
+        rect: DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(1, 0), DeviceIntSize::new(2, 2)).cast_unit(),
+        total_size: size.cast_unit(), surface_origin_is_top_left: true,
+    };
+    device.begin_render_pass(&desc);
+    device.bind_program(&program);
+    device.write_buffer(&mut instances, &[0f32, 0., 4., 2., 0., 0., 1., 1.], VertexUsageHint::Stream);
+    device.draw_indexed_triangles_instanced_u16(6, 1);
+    device.end_render_pass(StoreOp::Store);
+    device.end_frame();
+    let row = vec![0,255,0,255, 0,0,255,255, 0,0,255,255, 0,255,0,255];
+    assert_eq!(pixels(&mut device, size), row.repeat(2));
+    // Identical dynamic defaults must still be emitted for each new command buffer.
+    for color in [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]] {
+        device.begin_frame();
+        device.bind_vertex_array(&array);
+        device.begin_render_pass(&pass(size));
+        device.bind_program(&program);
+        device.set_uniforms(&program, &Transform3D::ortho(0., 4., 0., 2., -1., 1.));
+        device.write_buffer(&mut instances,
+            &[0f32, 0., 4., 2., color[0], color[1], color[2], color[3]], VertexUsageHint::Stream);
+        device.draw_indexed_triangles_instanced_u16(6, 1);
+        device.end_render_pass(StoreOp::Store);
+        device.end_frame();
+        let rgba = color.map(|v| (v * 255.0) as u8);
+        assert_eq!(pixels(&mut device, size), rgba.repeat(8));
+    }
+    device.delete_program(program);
+    device.delete_vertex_array(array);
+    device.delete_buffer(vertices);
+    device.delete_buffer(instances);
     device.deinit();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
 }
