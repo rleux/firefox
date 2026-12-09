@@ -2048,6 +2048,16 @@ fn check_descriptor_heap_mixed_mode_pixels(descriptor_heap: bool, shared_webgpu:
                 .unwrap(),
         );
     }
+    let custom_vertices = owner.create_buffer_with_data(
+        "WR custom geometry with leading degenerate vertices",
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0],
+        wgt::BufferUsages::VERTEX,
+    ).unwrap();
+    let custom_indices = owner.create_buffer_with_data(
+        "WR custom geometry indices", as_bytes(&[4u16, 5, 6, 6, 5, 7]),
+        wgt::BufferUsages::INDEX,
+    ).unwrap();
     let mut readbacks = Vec::new();
     for frame in 0..3 {
         native.begin_frame().unwrap();
@@ -2076,14 +2086,19 @@ fn check_descriptor_heap_mixed_mode_pixels(descriptor_heap: bool, shared_webgpu:
                     Some(uniform.clone()), &[(image.sampled.clone(), filter)], &[], &native.samplers,
                 ).unwrap(),
                 tile_textures: None,
-                vertices: native.quad.clone(),
+                geometry: DrawGeometry::Quad,
                 instances: Some(instance),
-                indices: Some((native.quad_indices.clone(), wgt::IndexFormat::Uint16)),
                 first: 0,
                 count: 6,
                 instance_count: 1,
                 scissor: DeviceIntRect::from_size(size),
             };
+            if x == 6 {
+                draw.geometry = DrawGeometry::Custom {
+                    vertices: custom_vertices.clone(),
+                    indices: Some((custom_indices.clone(), wgt::IndexFormat::Uint16)),
+                };
+            }
             if x % 2 == 1 {
                 use self::core::binding_model::{BindGroupEntry, BindingResource, BufferBinding};
                 let group =

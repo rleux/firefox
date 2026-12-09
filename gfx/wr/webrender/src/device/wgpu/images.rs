@@ -54,7 +54,12 @@ impl Image {
                 view_formats: vec![],
             })
             .map_err(|e| e.to_string())?;
-        let sampled = raw.create_view(&Default::default());
+        // WR creates Depth32Float images only for scratch depth attachments.
+        let sampled = raw.create_view(&core::resource::TextureViewDescriptor {
+            usage: (format == wgt::TextureFormat::Depth32Float)
+                .then_some(wgt::TextureUsages::RENDER_ATTACHMENT),
+            ..Default::default()
+        });
         let mut levels = SmallVec::with_capacity(mip_level_count as usize);
         for mip in 0..mip_level_count {
             if mip_level_count == 1 {

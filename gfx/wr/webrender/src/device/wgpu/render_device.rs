@@ -32,13 +32,21 @@ mod primitive_pass;
 use primitive_pass::PrimitivePipelines;
 
 #[cfg_attr(test, derive(Clone))]
+enum DrawGeometry {
+    Quad,
+    Custom {
+        vertices: Arc<core::resource::Buffer>,
+        indices: Option<(Arc<core::resource::Buffer>, wgt::IndexFormat)>,
+    },
+}
+
+#[cfg_attr(test, derive(Clone))]
 struct Draw {
     pipeline: Arc<DrawPipeline>,
     bindings: Arc<core::binding_model::BindGroup>,
     tile_textures: Option<Arc<core::binding_model::BindGroup>>,
-    vertices: Arc<core::resource::Buffer>,
+    geometry: DrawGeometry,
     instances: Option<InstanceSlice>,
-    indices: Option<(Arc<core::resource::Buffer>, wgt::IndexFormat)>,
     first: u32,
     count: u32,
     instance_count: u32,
@@ -618,7 +626,8 @@ impl RenderDevice {
         let encoder = self.encoder.take()?;
         self.instances.seal(&mut self.instance_pool);
         self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
-        Some(encoder.finish(&wgt::CommandBufferDescriptor::default()))
+        // These private commands use only unmapped, completed-before-reuse WR upload pages.
+        Some(unsafe { encoder.finish_with_flushed_host_writes(&wgt::CommandBufferDescriptor::default()) })
     }
 
     fn collect_native_commands(&mut self) -> Result<()> {
@@ -1040,17 +1049,28 @@ impl RenderDevice {
                     draw.scissor.height() as u32,
                 );
             }
-            let canonical_quad = Arc::ptr_eq(&draw.vertices, &self.quad)
-                && matches!(
-                    draw.indices.as_ref(),
-                    Some((indices, wgt::IndexFormat::Uint16))
-                        if Arc::ptr_eq(indices, &self.quad_indices)
-                );
-            let bind_geometry = !state.quad_bound || !canonical_quad;
-            state.quad_bound = canonical_quad;
-            if bind_geometry {
-                native.set_vertex_buffer(0, Some(draw.vertices), 0, None);
-            }
+            let indexed = match draw.geometry {
+                DrawGeometry::Quad => {
+                    if !state.quad_bound {
+                        native.set_vertex_buffer(0, Some(self.quad.clone()), 0, None);
+                        native.set_index_buffer(
+                            self.quad_indices.clone(), wgt::IndexFormat::Uint16, 0, None,
+                        );
+                    }
+                    state.quad_bound = true;
+                    true
+                }
+                DrawGeometry::Custom { vertices, indices } => {
+                    native.set_vertex_buffer(0, Some(vertices), 0, None);
+                    state.quad_bound = false;
+                    if let Some((indices, format)) = indices {
+                        native.set_index_buffer(indices, format, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
             if let Some(instances) = draw.instances {
                 native.set_vertex_buffer(
                     1,
@@ -1059,10 +1079,7 @@ impl RenderDevice {
                     Some(instances.size),
                 );
             }
-            if let Some((indices, format)) = draw.indices {
-                if bind_geometry {
-                    native.set_index_buffer(indices, format, 0, None);
-                }
+            if indexed {
                 native.draw_indexed(draw.count, draw.instance_count, draw.first, 0, 0);
             } else {
                 native.draw(draw.count, draw.instance_count, draw.first, 0);
@@ -1195,7 +1212,7 @@ impl RenderDevice {
             .and_then(|id| vertex_arrays.arrays.get(&id))
             .ok_or("No Vulkan vertex array is bound")?;
         array.validate_layout(pipeline.shader)?;
-        let (vertices, instance_buffer, index_buffer, first) = if pipeline.instance_stride != 0 {
+        let (geometry, instance_buffer, first) = if pipeline.instance_stride != 0 {
             if array.divisor != 1
                 || count != 6
                 || index_format != Some(wgt::IndexFormat::Uint16)
@@ -1232,12 +1249,7 @@ impl RenderDevice {
             let instance_buffer = self
                 .instances
                 .append(&self.owner, &mut self.instance_pool, bytes)?;
-            (
-                self.quad.clone(),
-                Some(instance_buffer),
-                Some((self.quad_indices.clone(), wgt::IndexFormat::Uint16)),
-                0,
-            )
+            (DrawGeometry::Quad, Some(instance_buffer), 0)
         } else {
             if instance_data.is_some() {
                 return Err("Vulkan streaming draws require an instanced shader".into());
@@ -1275,15 +1287,14 @@ impl RenderDevice {
             } else {
                 None
             };
-            (vertex, None, indices, first as u32)
+            (DrawGeometry::Custom { vertices: vertex, indices }, None, first as u32)
         };
         let draw = Draw {
             pipeline,
             bindings,
             tile_textures: None,
-            vertices,
+            geometry,
             instances: instance_buffer,
-            indices: index_buffer,
             first,
             count: count as u32,
             instance_count: instances as u32,

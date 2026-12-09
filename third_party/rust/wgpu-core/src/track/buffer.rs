@@ -662,6 +662,7 @@ impl DeviceBufferTracker {
         &'a mut self,
         tracker: &'a BufferTracker,
         snatch_guard: &'b SnatchGuard<'b>,
+        flushed_host_writes: bool,
     ) -> impl Iterator<Item = BufferBarrier<'a, dyn hal::DynBuffer>> {
         for index in tracker.metadata.owned_indices() {
             self.tracker_assert_in_bounds(index);
@@ -684,9 +685,19 @@ impl DeviceBufferTracker {
             unsafe { update(&mut self.current_states, index, end_state_provider) };
         }
 
-        self.temp.drain(..).map(|pending| {
+        self.temp.drain(..).filter_map(move |pending| {
             let buf = unsafe { tracker.metadata.get_resource_unchecked(pending.id as _) };
-            pending.into_hal(buf, snatch_guard)
+            // Vulkan submission makes prior flushed host writes visible; tracker updates above remain.
+            if flushed_host_writes
+                && pending.usage.from == BufferUses::MAP_WRITE
+                && ((pending.usage.to == BufferUses::COPY_SRC
+                    && buf.usage == (wgt::BufferUsages::MAP_WRITE | wgt::BufferUsages::COPY_SRC))
+                    || (pending.usage.to == BufferUses::VERTEX
+                        && buf.usage == (wgt::BufferUsages::MAP_WRITE | wgt::BufferUsages::VERTEX)))
+            {
+                return None;
+            }
+            Some(pending.into_hal(buf, snatch_guard))
         })
     }
 }
