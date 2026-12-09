@@ -1821,6 +1821,7 @@ impl Queue {
                         &mut trackers,
                         &baked.trackers,
                         &submission.snatch_guard,
+                        baked.flushed_host_writes,
                     );
 
                     if let Err(e) = baked.encoder.close_and_push_front() {

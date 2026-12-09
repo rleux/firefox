@@ -825,6 +825,7 @@ impl Drop for InnerCommandEncoder {
 /// Look at the documentation for [`CommandBufferMutable`] for an explanation of
 /// the fields in this struct. This is the "built" counterpart to that type.
 pub(crate) struct BakedCommands {
+    pub(crate) flushed_host_writes: bool,
     pub(crate) encoder: InnerCommandEncoder,
     pub(crate) trackers: Tracker,
     pub(crate) temp_resources: Vec<TempResource>,
@@ -837,6 +838,7 @@ pub(crate) struct BakedCommands {
 
 /// The mutable state of a [`CommandBuffer`].
 pub struct CommandBufferMutable {
+    flushed_host_writes: bool,
     /// The [`wgpu_hal::Api::CommandBuffer`]s we've built so far, and the encoder
     /// they belong to.
     ///
@@ -876,6 +878,7 @@ pub struct CommandBufferMutable {
 impl CommandBufferMutable {
     pub(crate) fn into_baked_commands(self) -> BakedCommands {
         BakedCommands {
+            flushed_host_writes: self.flushed_host_writes,
             encoder: self.encoder,
             trackers: self.trackers,
             temp_resources: self.temp_resources,
@@ -923,6 +926,7 @@ impl CommandEncoder {
             data: Mutex::new(
                 rank::COMMAND_BUFFER_DATA,
                 CommandEncoderStatus::Recording(CommandBufferMutable {
+                    flushed_host_writes: false,
                     encoder: InnerCommandEncoder {
                         raw: ManuallyDrop::new(encoder),
                         list: Vec::new(),
@@ -1073,12 +1077,13 @@ impl CommandEncoder {
         base: &mut DeviceTracker,
         head: &Tracker,
         snatch_guard: &SnatchGuard,
+        flushed_host_writes: bool,
     ) {
         profiling::scope!("insert_barriers_from_device_tracker");
 
         let buffer_barriers = base
             .buffers
-            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard)
+            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard, flushed_host_writes)
             .collect::<Vec<_>>();
 
         let texture_barriers = base
@@ -1342,6 +1347,7 @@ impl CommandEncoder {
     fn finish_inner(
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
+        flushed_host_writes: bool,
     ) -> (Arc<CommandBuffer>, Option<CommandEncoderError>) {
         profiling::scope!("CommandEncoder::finish");
 
@@ -1349,6 +1355,7 @@ impl CommandEncoder {
 
         let res = match status {
             CommandEncoderStatus::Finished(mut cmd_buf_data) => {
+                cmd_buf_data.flushed_host_writes = flushed_host_writes;
                 match Self::encode_commands(&self.device, &mut cmd_buf_data) {
                     Ok(()) => Ok(cmd_buf_data),
                     Err(error) => Err(EncoderErrorState {
@@ -1407,7 +1414,30 @@ impl CommandEncoder {
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
     ) -> Arc<CommandBuffer> {
-        let (cmd_buf, error) = self.finish_inner(desc);
+        self.finish_with_host_write_sync(desc, false)
+    }
+
+    /// Finish Vulkan commands whose host-written upload buffers use submission visibility.
+    ///
+    /// # Safety
+    /// The encoder must use Vulkan. For buffers with exactly MAP_WRITE | COPY_SRC
+    /// or MAP_WRITE | VERTEX usage, every MAP_WRITE tracker state must represent
+    /// real host writes completed and flushed before submission, with prior GPU
+    /// accesses finished before those writes. Commands must not synthesize
+    /// MAP_WRITE states or access these mappings concurrently with GPU execution.
+    pub unsafe fn finish_with_flushed_host_writes(
+        self: &Arc<Self>,
+        desc: &wgt::CommandBufferDescriptor<Label>,
+    ) -> Arc<CommandBuffer> {
+        self.finish_with_host_write_sync(desc, true)
+    }
+
+    fn finish_with_host_write_sync(
+        self: &Arc<Self>,
+        desc: &wgt::CommandBufferDescriptor<Label>,
+        flushed_host_writes: bool,
+    ) -> Arc<CommandBuffer> {
+        let (cmd_buf, error) = self.finish_inner(desc, flushed_host_writes);
         if let Some(error) = error {
             self.device
                 .handle_error(error, Some(self.label()), "CommandEncoder::finish");
