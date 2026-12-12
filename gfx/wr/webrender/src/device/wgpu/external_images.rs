@@ -358,11 +358,10 @@ impl ExternalTextureRegistry {
     #[cfg(test)]
     pub(crate) fn test_native_signals_complete(&self) -> bool {
         self.in_flight.borrow().iter().all(|batch| {
-            batch._signals.iter().all(|(timeline, value)| {
-                timeline
-                    .current_value()
-                    .is_ok_and(|current| current >= *value)
-            })
+            batch._retirement.current_value().is_ok_and(|current| current >= batch.point)
+                && batch._signals.iter().all(|(timeline, value)| {
+                    timeline.current_value().is_ok_and(|current| current >= *value)
+                })
         })
     }
     pub fn device(&self) -> &Arc<Device> {
@@ -841,7 +840,7 @@ impl ExternalTextureRegistry {
         let operations = std::mem::take(&mut *self.operations.borrow_mut());
         let waits = std::mem::take(&mut *self.waits.borrow_mut());
         let binary_waits = std::mem::take(&mut *self.binary_waits.borrow_mut());
-        let mut signals = std::mem::take(&mut *self.signals.borrow_mut());
+        let signals = std::mem::take(&mut *self.signals.borrow_mut());
         let outcome = unsafe {
             self.owner.submit_native(
                 commands,
@@ -919,7 +918,6 @@ impl ExternalTextureRegistry {
         }
         // No fallible operation after the native submit can bypass native retention.
         if outcome.may_be_in_flight {
-            signals.push((self.retirement.clone(), point));
             self.in_flight.borrow_mut().push_back(InFlight {
                 point,
                 submission: submitted_index.unwrap_or(0),
