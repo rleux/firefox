@@ -443,6 +443,9 @@ impl Surface {
         self.outcome = None;
         Ok(())
     }
+    pub fn acquired_texture(&self) -> Option<&Arc<core::resource::Texture>> {
+        self.acquired.as_ref().map(|image| &image.raw)
+    }
     pub fn has_output(&self) -> bool {
         self.acquired.is_some()
     }
