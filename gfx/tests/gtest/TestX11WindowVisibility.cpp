@@ -135,6 +135,27 @@ TEST_F(X11WindowVisibilityTest, UnmappedAncestorIsHidden) {
   EXPECT_EQ(visibility.Query(), State::Visible);
 }
 
+TEST_F(X11WindowVisibilityTest, ReparentInvalidatesVisibleCache) {
+  using State = X11WindowVisibility::State;
+  MapAll();
+  auto visibility = Visibility();
+  EXPECT_EQ(visibility.Query(), State::Visible);
+  EXPECT_EQ(visibility.Query(), State::Visible);
+  XUnmapWindow(mDisplay, mOther);
+  XReparentWindow(mDisplay, mWindow, mOther, 0, 0);
+  XSync(mDisplay, False);
+  EXPECT_EQ(visibility.Query(), State::Hidden);
+  XMapWindow(mDisplay, mOther);
+  XSync(mDisplay, False);
+  EXPECT_EQ(visibility.Query(), State::Visible);
+  XUnmapWindow(mDisplay, mOther);
+  XSync(mDisplay, False);
+  EXPECT_EQ(visibility.Query(), State::Hidden);
+  XReparentWindow(mDisplay, mWindow, mParent, 0, 0);
+  XSync(mDisplay, False);
+  EXPECT_EQ(visibility.Query(), State::Visible);
+}
+
 TEST_F(X11WindowVisibilityTest, HiddenClearAndMissingProperties) {
   using State = X11WindowVisibility::State;
   MapAll();

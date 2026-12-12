@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+struct xcb_connection_t;
+
 namespace mozilla::wr {
 
 class X11WindowVisibility final {
@@ -15,9 +17,18 @@ class X11WindowVisibility final {
 
   X11WindowVisibility(void* aDisplay, uintptr_t aWindow)
       : mDisplay(aDisplay), mWindow(aWindow) {}
+  ~X11WindowVisibility();
+  X11WindowVisibility(const X11WindowVisibility&) = delete;
+  X11WindowVisibility& operator=(const X11WindowVisibility&) = delete;
   State Query();
 
  private:
+  State QueryServer();
+  bool WatchAncestors();
+  void Disconnect();
+  xcb_connection_t* mObserver = nullptr;
+  bool mVisible = false;
+  bool mWatchFailed = false;
   // The caller retains the display for this object's lifetime.
   void* mDisplay;
   uintptr_t mWindow;

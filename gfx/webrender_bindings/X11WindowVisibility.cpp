@@ -11,10 +11,88 @@
 
 namespace mozilla::wr {
 
+X11WindowVisibility::~X11WindowVisibility() { Disconnect(); }
+
+void X11WindowVisibility::Disconnect() {
+  if (mObserver) {
+    xcb_disconnect(mObserver);
+    mObserver = nullptr;
+  }
+  mVisible = false;
+}
+
+bool X11WindowVisibility::WatchAncestors() {
+  // A separate connection owns only our subscriptions and events.
+  mObserver = xcb_connect(DisplayString(static_cast<Display*>(mDisplay)), nullptr);
+  if (!mObserver || xcb_connection_has_error(mObserver)) {
+    return false;
+  }
+  auto window = static_cast<xcb_window_t>(mWindow);
+  uint32_t mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
+  // Bound setup work even if another client keeps reparenting the window.
+  for (unsigned depth = 0; depth < 32; ++depth) {
+    auto watch = xcb_change_window_attributes_checked(mObserver, window,
+                                                      XCB_CW_EVENT_MASK, &mask);
+    auto tree = xcb_query_tree(mObserver, window);
+    UniqueFreePtr<xcb_query_tree_reply_t> reply(
+        xcb_query_tree_reply(mObserver, tree, nullptr));
+    UniqueFreePtr<xcb_generic_error_t> error(xcb_request_check(mObserver, watch));
+    if (!reply || error) {
+      return false;
+    }
+    if (reply->parent == reply->root || window == reply->root) {
+      return true;
+    }
+    window = reply->parent;
+    mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+  }
+  return false;
+}
+
 X11WindowVisibility::State X11WindowVisibility::Query() {
   if (!mDisplay || !mWindow || mWindow > UINT32_MAX) {
     return State::Unknown;
   }
+  if (mObserver) {
+    // Fall back to synchronous queries if the observer cannot keep up.
+    unsigned drained = 0;
+    while (auto* raw = xcb_poll_for_event(mObserver)) {
+      UniqueFreePtr<xcb_generic_event_t> event(raw);
+      if (++drained > 128) {
+        Disconnect();
+        mWatchFailed = true;
+        break;
+      }
+      const auto type = event->response_type & 0x7f;
+      if (type == XCB_REPARENT_NOTIFY || type == XCB_DESTROY_NOTIFY || !type) {
+        Disconnect();
+        break;
+      }
+      if (type == XCB_MAP_NOTIFY || type == XCB_UNMAP_NOTIFY ||
+          (type == XCB_PROPERTY_NOTIFY &&
+           reinterpret_cast<xcb_property_notify_event_t*>(raw)->atom == mStateAtom)) {
+        mVisible = false;
+      }
+    }
+    if (mObserver && xcb_connection_has_error(mObserver)) {
+      Disconnect();
+      mWatchFailed = true;
+    }
+    if (mVisible) {
+      return State::Visible;
+    }
+  }
+  if (!mObserver && !mWatchFailed && !WatchAncestors()) {
+    Disconnect();
+    mWatchFailed = true;
+  }
+  const auto state = QueryServer();
+  // Never suppress a restore on a stale Hidden or Unknown result.
+  mVisible = mObserver && state == State::Visible;
+  return state;
+}
+
+X11WindowVisibility::State X11WindowVisibility::QueryServer() {
   auto* display = static_cast<Display*>(mDisplay);
   auto* connection = XGetXCBConnection(display);
   if (!connection || xcb_connection_has_error(connection)) {
