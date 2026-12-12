@@ -357,6 +357,11 @@ RenderedFrameId RenderCompositorVulkan::UpdateFrameId() {
     Fail();
     return frame;
   }
+  ScheduleCompletionPoll();
+  return frame;
+}
+
+void RenderCompositorVulkan::ScheduleCompletionPoll() {
   if (!mFrames.HasPendingFrames()) {
     mCompletionTimer.Stop();
   } else if (!mCompletionTimer.IsRunning()) {
@@ -364,7 +369,6 @@ RenderedFrameId RenderCompositorVulkan::UpdateFrameId() {
     mCompletionTimer.Start(base::TimeDelta::FromMilliseconds(16), this,
                            &RenderCompositorVulkan::PollPendingFrames);
   }
-  return frame;
 }
 
 bool RenderCompositorVulkan::PollCompletions() {
@@ -386,7 +390,11 @@ bool RenderCompositorVulkan::PollCompletions() {
 
 void RenderCompositorVulkan::PollPendingFrames() {
   auto previous = mFrames.CompletedFrame();
-  if (PollCompletions() && previous != mFrames.CompletedFrame()) {
+  if (!PollCompletions()) {
+    return;
+  }
+  ScheduleCompletionPoll();
+  if (previous != mFrames.CompletedFrame()) {
     auto* thread = RenderThread::Get();
     if (thread && !thread->HasShutdown()) {
       thread->NotifyGpuCompleted(mWindowId, mFrames.CompletedFrame());

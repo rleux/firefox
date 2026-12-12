@@ -146,6 +146,7 @@ class RenderCompositorVulkan final : public RenderCompositor {
  private:
   bool PollCompletions();
   void UpdateWindowVisibility();
+  void ScheduleCompletionPoll();
   void PollPendingFrames();
   void Fail();
   void WakeUp();
@@ -163,7 +164,7 @@ class RenderCompositorVulkan final : public RenderCompositor {
   // deletion.
   Renderer* mRenderer = nullptr;
   WindowId mWindowId{};
-  base::RepeatingTimer<RenderCompositorVulkan> mCompletionTimer;
+  base::OneShotTimer<RenderCompositorVulkan> mCompletionTimer;
   bool mPaused = false;
   bool mFailed = false;
   bool mReadingNativeSnapshot = false;
