@@ -2322,7 +2322,8 @@ fn validate_command_buffer(
                         // Compare the Arcs by pointer as Textures don't implement Eq.
                         surface_textures.insert(Arc::as_ptr(texture), texture.clone());
 
-                        true
+                        // Keep the surface in the submission for acquire/present synchronization.
+                        cmd_buf_data.presented_surface != Some(texture.tracker_index())
                     }
                 };
                 if should_extend {

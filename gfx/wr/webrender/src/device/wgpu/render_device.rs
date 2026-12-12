@@ -623,11 +623,19 @@ impl RenderDevice {
         Ok(encoder.as_ref().unwrap())
     }
     fn finish_encoder(&mut self) -> Option<Arc<core::command::CommandBuffer>> {
+        self.finish_encoder_for_submit(false)
+    }
+    fn finish_encoder_for_submit(&mut self, present: bool) -> Option<Arc<core::command::CommandBuffer>> {
         let encoder = self.encoder.take()?;
+        let surface = if present {
+            self.surface.as_ref().and_then(|s| s.acquired_texture())
+        } else {
+            None
+        };
         self.instances.seal(&mut self.instance_pool);
         self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
         // These private commands use only unmapped, completed-before-reuse WR upload pages.
-        Some(unsafe { encoder.finish_with_flushed_host_writes(&wgt::CommandBufferDescriptor::default()) })
+        Some(unsafe { encoder.finish_with_flushed_host_writes(&wgt::CommandBufferDescriptor::default(), surface) })
     }
 
     fn collect_native_commands(&mut self) -> Result<()> {
@@ -703,7 +711,7 @@ impl RenderDevice {
         }
         self.collect_native_commands()?;
         let mut commands = std::mem::take(&mut self.ordered_commands);
-        if let Some(buffer) = self.finish_encoder() {
+        if let Some(buffer) = self.finish_encoder_for_submit(present && commands.is_empty()) {
             commands.push(buffer);
         }
         #[cfg(target_os = "linux")]

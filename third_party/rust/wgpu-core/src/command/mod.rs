@@ -104,7 +104,7 @@ use crate::init_tracker::BufferInitTrackerAction;
 use crate::ray_tracing::{AsAction, BuildAccelerationStructureError};
 use crate::resource::{
     DestroyedResourceError, InvalidOrDestroyedResourceError, InvalidResourceError, Labeled,
-    ParentDevice as _, QuerySet,
+    ParentDevice as _, QuerySet, Texture, TextureInner, Trackable,
 };
 use crate::track::{DeviceTracker, ResourceUsageCompatibilityError, Tracker, UsageScope};
 use crate::{api_log, resource_log, Label};
@@ -839,6 +839,7 @@ pub(crate) struct BakedCommands {
 /// The mutable state of a [`CommandBuffer`].
 pub struct CommandBufferMutable {
     flushed_host_writes: bool,
+    pub(crate) presented_surface: Option<crate::track::TrackerIndex>,
     /// The [`wgpu_hal::Api::CommandBuffer`]s we've built so far, and the encoder
     /// they belong to.
     ///
@@ -927,6 +928,7 @@ impl CommandEncoder {
                 rank::COMMAND_BUFFER_DATA,
                 CommandEncoderStatus::Recording(CommandBufferMutable {
                     flushed_host_writes: false,
+                    presented_surface: None,
                     encoder: InnerCommandEncoder {
                         raw: ManuallyDrop::new(encoder),
                         list: Vec::new(),
@@ -1100,6 +1102,7 @@ impl CommandEncoder {
     fn encode_commands(
         device: &Arc<Device>,
         cmd_buf_data: &mut CommandBufferMutable,
+        surface: Option<&Arc<Texture>>,
     ) -> Result<(), CommandEncoderError> {
         device.check_is_valid()?;
         let snatch_guard = device.snatchable_lock.read();
@@ -1123,6 +1126,16 @@ impl CommandEncoder {
             );
         }
 
+        // Only a final stored pass on the acquired image qualifies. Copies
+        // (including readback) and split submissions keep queue finalization.
+        let surface = surface.filter(|texture| {
+            let Some(ArcCommand::RunRenderPass { color_attachments, .. }) = commands.last() else {
+                return false;
+            };
+            matches!(color_attachments.as_slice(), [Some(at)]
+                if at.resolve_target.is_none() && at.store_op == StoreOp::Store
+                    && Arc::ptr_eq(&at.view.parent, texture))
+        });
         for command in commands {
             if matches!(
                 command,
@@ -1333,6 +1346,23 @@ impl CommandEncoder {
             ))?;
         }
 
+        if let Some(texture) = surface.filter(|_| cmd_buf_data.encoder.is_open) {
+            if let Ok(inner @ TextureInner::Surface { .. }) = texture.try_inner(&snatch_guard) {
+                // Update the end state used by device tracking, preserving the
+                // first use for the submission prologue.
+                for transition in cmd_buf_data.trackers.textures.set_single(
+                    texture,
+                    texture.full_range.clone(),
+                    wgt::TextureUses::PRESENT,
+                ) {
+                    unsafe {
+                        cmd_buf_data.encoder.raw.transition_textures(&[transition.into_hal(inner.raw())]);
+                    }
+                }
+                cmd_buf_data.presented_surface = Some(texture.tracker_index());
+            }
+        }
+
         // Close the encoder, unless it was closed already by a render or compute pass.
         cmd_buf_data.encoder.close_if_open()?;
 
@@ -1348,6 +1378,7 @@ impl CommandEncoder {
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
         flushed_host_writes: bool,
+        surface: Option<&Arc<Texture>>,
     ) -> (Arc<CommandBuffer>, Option<CommandEncoderError>) {
         profiling::scope!("CommandEncoder::finish");
 
@@ -1356,7 +1387,7 @@ impl CommandEncoder {
         let res = match status {
             CommandEncoderStatus::Finished(mut cmd_buf_data) => {
                 cmd_buf_data.flushed_host_writes = flushed_host_writes;
-                match Self::encode_commands(&self.device, &mut cmd_buf_data) {
+                match Self::encode_commands(&self.device, &mut cmd_buf_data, surface) {
                     Ok(()) => Ok(cmd_buf_data),
                     Err(error) => Err(EncoderErrorState {
                         error,
@@ -1414,7 +1445,7 @@ impl CommandEncoder {
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
     ) -> Arc<CommandBuffer> {
-        self.finish_with_host_write_sync(desc, false)
+        self.finish_with_host_write_sync(desc, false, None)
     }
 
     /// Finish Vulkan commands whose host-written upload buffers use submission visibility.
@@ -1425,19 +1456,23 @@ impl CommandEncoder {
     /// real host writes completed and flushed before submission, with prior GPU
     /// accesses finished before those writes. Commands must not synthesize
     /// MAP_WRITE states or access these mappings concurrently with GPU execution.
+    /// If supplied, the acquired surface is presented immediately after this
+    /// command buffer, the only one in the submission.
     pub unsafe fn finish_with_flushed_host_writes(
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
+        surface: Option<&Arc<Texture>>,
     ) -> Arc<CommandBuffer> {
-        self.finish_with_host_write_sync(desc, true)
+        self.finish_with_host_write_sync(desc, true, surface)
     }
 
     fn finish_with_host_write_sync(
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
         flushed_host_writes: bool,
+        surface: Option<&Arc<Texture>>,
     ) -> Arc<CommandBuffer> {
-        let (cmd_buf, error) = self.finish_inner(desc, flushed_host_writes);
+        let (cmd_buf, error) = self.finish_inner(desc, flushed_host_writes, surface);
         if let Some(error) = error {
             self.device
                 .handle_error(error, Some(self.label()), "CommandEncoder::finish");
