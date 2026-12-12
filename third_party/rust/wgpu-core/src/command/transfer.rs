@@ -1262,7 +1262,8 @@ pub(super) fn copy_buffer_to_texture(
     source: &wgt::TexelCopyBufferInfo<Arc<Buffer>>,
     destination: &wgt::TexelCopyTextureInfo<Arc<Texture>>,
     copy_size: &Extent3d,
-) -> Result<(), CommandEncoderError> {
+    defer: bool,
+) -> Result<Option<hal::BufferTextureCopy>, CommandEncoderError> {
     let dst_texture = &destination.texture;
     let src_buffer = &source.buffer;
 
@@ -1323,7 +1324,7 @@ pub(super) fn copy_buffer_to_texture(
     // as required by the spec), but before any side effects.
     if copy_size.width == 0 || copy_size.height == 0 || copy_size.depth_or_array_layers == 0 {
         log::trace!("Ignoring copy_buffer_to_texture of size 0");
-        return Ok(());
+        return Ok(None);
     }
 
     // Handle texture init *before* dealing with barrier transitions so we
@@ -1354,6 +1355,16 @@ pub(super) fn copy_buffer_to_texture(
         is_contiguous,
     );
 
+    // A prefix of copies cannot encounter an earlier render-pass discard.
+    // Keep tracking and initialization here, delaying only the native copy.
+    if defer && array_layer_count == 1 && src_barrier.is_none() && dst_barrier.is_empty() {
+        return Ok(Some(hal::BufferTextureCopy {
+            buffer_layout: source.layout,
+            texture_base: dst_base,
+            size: hal_copy_extent,
+        }));
+    }
+
     let regions = (0..array_layer_count)
         .map(|rel_array_layer| {
             let mut texture_base = dst_base.clone();
@@ -1376,7 +1387,7 @@ pub(super) fn copy_buffer_to_texture(
             .copy_buffer_to_texture(src_raw, dst_raw, &regions);
     }
 
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn copy_texture_to_buffer(

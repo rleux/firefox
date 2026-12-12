@@ -1780,9 +1780,10 @@ impl Queue {
                 lose_device_on_error = true;
 
                 // Note: locking the trackers has to be done after the storages
-                let mut trackers = self.device.trackers.lock();
+                let mut tracker_guard = Some(self.device.trackers.lock());
 
                 for mut baked in baked_command_buffers {
+                    let trackers = tracker_guard.as_deref_mut().unwrap();
                     profiling::scope!("process baked commands");
 
                     if let Err(e) = baked
@@ -1799,10 +1800,10 @@ impl Queue {
                         break 'error Err(e.into());
                     }
 
-                    baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard);
+                    baked.initialize_buffer_memory(trackers, &submission.snatch_guard);
 
                     let depth_slice_discards = match baked.initialize_texture_memory(
-                        &mut trackers,
+                        trackers,
                         &self.device,
                         &submission.snatch_guard,
                     ) {
@@ -1818,17 +1819,38 @@ impl Queue {
                     // device already knows these resources exist.
                     CommandEncoder::insert_barriers_from_device_tracker(
                         baked.encoder.raw.as_mut(),
-                        &mut trackers,
+                        trackers,
                         &baked.trackers,
                         &submission.snatch_guard,
                         baked.flushed_host_writes,
                     );
 
+                    let finalize = !depth_slice_discards.is_empty() || !used_surface_textures.is_empty();
+                    if !baked.leading_uploads.is_empty() {
+                        // The WR present path has one command buffer. No further
+                        // tracker access is needed unless finalization is pending.
+                        if command_buffers.len() == 1 && !finalize {
+                            drop(tracker_guard.take());
+                        }
+                        for upload in &baked.leading_uploads {
+                            // Submission validation and the held snatch guard keep
+                            // both resources live through encoding.
+                            let src = upload.src.raw(&submission.snatch_guard).unwrap();
+                            let dst = upload.dst.raw(&submission.snatch_guard).unwrap();
+                            unsafe {
+                                baked.encoder.raw.copy_buffer_to_texture(
+                                    src, dst, core::slice::from_ref(&upload.region),
+                                );
+                            }
+                        }
+                    }
+
                     if let Err(e) = baked.encoder.close_and_push_front() {
                         break 'error Err(e.into());
                     }
 
-                    if !depth_slice_discards.is_empty() || !used_surface_textures.is_empty() {
+                    if finalize {
+                        let trackers = tracker_guard.as_deref_mut().unwrap();
                         if let Err(e) = baked.encoder.open_pass(hal_label(
                             Some("(wgpu internal) Finalize"),
                             self.device.instance_flags,
@@ -1838,7 +1860,7 @@ impl Queue {
 
                         if let Err(e) = baked.initialize_discarded_depth_slices(
                             depth_slice_discards,
-                            &mut trackers,
+                            trackers,
                             &self.device,
                             &submission.snatch_guard,
                         ) {
