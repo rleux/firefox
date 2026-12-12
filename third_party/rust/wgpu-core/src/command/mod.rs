@@ -823,9 +823,16 @@ impl Drop for InnerCommandEncoder {
     }
 }
 
+pub(crate) struct LeadingUpload {
+    pub(crate) src: Arc<crate::resource::Buffer>,
+    pub(crate) dst: Arc<Texture>,
+    pub(crate) region: hal::BufferTextureCopy,
+}
+
 /// Look at the documentation for [`CommandBufferMutable`] for an explanation of
 /// the fields in this struct. This is the "built" counterpart to that type.
 pub(crate) struct BakedCommands {
+    pub(crate) leading_uploads: Vec<LeadingUpload>,
     pub(crate) flushed_host_writes: bool,
     pub(crate) encoder: InnerCommandEncoder,
     pub(crate) trackers: Tracker,
@@ -839,6 +846,7 @@ pub(crate) struct BakedCommands {
 
 /// The mutable state of a [`CommandBuffer`].
 pub struct CommandBufferMutable {
+    leading_uploads: Vec<LeadingUpload>,
     flushed_host_writes: bool,
     pub(crate) presented_surface: Option<crate::track::TrackerIndex>,
     /// The [`wgpu_hal::Api::CommandBuffer`]s we've built so far, and the encoder
@@ -880,6 +888,7 @@ pub struct CommandBufferMutable {
 impl CommandBufferMutable {
     pub(crate) fn into_baked_commands(self) -> BakedCommands {
         BakedCommands {
+            leading_uploads: self.leading_uploads,
             flushed_host_writes: self.flushed_host_writes,
             encoder: self.encoder,
             trackers: self.trackers,
@@ -928,6 +937,7 @@ impl CommandEncoder {
             data: Mutex::new(
                 rank::COMMAND_BUFFER_DATA,
                 CommandEncoderStatus::Recording(CommandBufferMutable {
+                    leading_uploads: Vec::new(),
                     flushed_host_writes: false,
                     presented_surface: None,
                     encoder: InnerCommandEncoder {
@@ -1137,7 +1147,10 @@ impl CommandEncoder {
                 if at.resolve_target.is_none() && at.store_op == StoreOp::Store
                     && Arc::ptr_eq(&at.view.parent, texture))
         });
-        for command in commands {
+        // Preserve the order of the WR upload prefix. Any other command or
+        // locally required barrier ends it, including an inline initialization.
+        let allow_prefix = surface.is_some() && commands.len() >= 4;
+        for (index, command) in commands.into_iter().enumerate() {
             if matches!(
                 command,
                 ArcCommand::RunRenderPass { .. }
@@ -1286,7 +1299,17 @@ impl CommandEncoder {
                         )?;
                     }
                     ArcCommand::CopyBufferToTexture { src, dst, size } => {
-                        transfer::copy_buffer_to_texture(&mut state, &src, &dst, &size)?;
+                        let defer = allow_prefix && index < 4
+                            && index == cmd_buf_data.leading_uploads.len();
+                        if let Some(region) = transfer::copy_buffer_to_texture(
+                            &mut state, &src, &dst, &size, defer,
+                        )? {
+                            cmd_buf_data.leading_uploads.push(LeadingUpload {
+                                src: src.buffer,
+                                dst: dst.texture,
+                                region,
+                            });
+                        }
                     }
                     ArcCommand::CopyTextureToBuffer { src, dst, size } => {
                         transfer::copy_texture_to_buffer(&mut state, &src, &dst, &size)?;
