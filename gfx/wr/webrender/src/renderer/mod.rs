@@ -771,6 +771,7 @@ pub struct Renderer {
     gpu_buffer_texture_edges_too_large: i32,
     gpu_buffer_last_data_edges: Vec<GpuBufferBlockEdge>,
     vertex_data: vertex::VertexDataRing,
+    defer_composite_tables: bool,
 
     pipeline_info: PipelineInfo,
 
@@ -3928,7 +3929,17 @@ impl Renderer {
             return;
         }
 
-        {
+        // RGB and YUV composition read source tiles and instance attributes,
+        // including resolved UVs. Only offscreen targets need the frame tables.
+        // Keep the last uploaded snapshots and ring slots until a consumer runs.
+        let composite_only = self.defer_composite_tables
+            && !frame.must_be_drawn()
+            && device_size.is_some()
+            && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
+            && frame.passes.iter().all(|pass| {
+                pass.alpha.targets.is_empty() && pass.color.targets.is_empty()
+            });
+        if !composite_only {
             let _gm = self.gpu_profiler.start_marker("gpu buffer update");
 
             Self::update_gpu_buffer_texture(
@@ -3957,7 +3968,9 @@ impl Renderer {
         self.device.set_depth_write(false);
         self.set_blend_mode(BlendMode::None, FramebufferKind::Other);
 
-        self.bind_frame_data(frame, results);
+        if !composite_only {
+            self.bind_frame_data(frame, results);
+        }
 
         let bytes_to_mb = 1.0 / 1000000.0;
         let gpu_buffer_bytes_f = frame.gpu_buffer_f.size.to_f32().area() * 16.0;

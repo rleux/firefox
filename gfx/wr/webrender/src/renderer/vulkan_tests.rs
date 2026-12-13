@@ -146,6 +146,27 @@ fn render_display_list(enable_shared_instance_buffer: bool) {
         renderer.update();
         renderer.render(size, 0).unwrap();
         let pixels = capture(&mut renderer, size);
+        if epoch == 0 {
+            // Change the palette without invalidating the cached picture.
+            let frame = &mut renderer.active_documents.get_mut(&document).unwrap().frame;
+            assert!(frame.has_been_rendered && frame.has_texture_cache_tasks);
+            let extra = frame.transform_palette[0].clone();
+            frame.transform_palette.push(extra);
+            renderer.gpu_buffer_last_data_f.clear();
+            let flags = renderer.debug_flags;
+            renderer.set_debug_flags(flags | DebugFlags::ECHO_DRIVER_MESSAGES);
+            let reused = renderer.render(size, 0).unwrap();
+            renderer.set_debug_flags(flags);
+            assert_eq!(reused.vertex_data_uploads, 0);
+            assert!(renderer.gpu_buffer_last_data_f.is_empty());
+            assert_eq!(pixels, capture(&mut renderer, size));
+
+            renderer.active_documents.get_mut(&document).unwrap().frame.has_been_rendered = false;
+            let redrawn = renderer.render(size, 0).unwrap();
+            assert_eq!(redrawn.vertex_data_uploads, 1);
+            assert!(!renderer.gpu_buffer_last_data_f.is_empty());
+            assert_eq!(pixels, capture(&mut renderer, size));
+        }
         for (index, pixel) in pixels.chunks_exact(4).enumerate() {
             if (8..24).contains(&(index % 32)) && (8..24).contains(&(index / 32)) {
                 let expected = if epoch == 0 {

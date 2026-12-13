@@ -753,7 +753,7 @@ pub fn create_webrender_instance(
 
     let gpu_profiler = device.create_gpu_profiler(options.enable_gpu_markers);
 
-    let independent_vertex_tables = device.api_info().kind == crate::GraphicsApi::Vulkan;
+    let vulkan = device.api_info().kind == crate::GraphicsApi::Vulkan;
     let mut renderer = Renderer {
         result_rx,
         update_blocked_on_images: false,
@@ -792,7 +792,8 @@ pub fn create_webrender_instance(
         gpu_buffer_texture_edges: None,
         gpu_buffer_texture_edges_too_large: 0,
         gpu_buffer_last_data_edges: Vec::new(),
-        vertex_data: vertex::VertexDataRing::new(independent_vertex_tables),
+        vertex_data: vertex::VertexDataRing::new(vulkan),
+        defer_composite_tables: vulkan,
         pipeline_info: PipelineInfo::default(),
         dither_matrix_texture,
         external_image_handler: None,
