@@ -490,6 +490,7 @@ impl<T> GpuBufferBuilderImpl<T> where T: Texel + std::convert::From<DeviceIntRec
         mut self,
         render_tasks: &RenderTaskGraph,
     ) -> GpuBuffer<T> {
+        let used_blocks = self.data.len();
         finish_row(&mut self.data);
 
         let len = self.data.len();
@@ -584,6 +585,7 @@ impl<T> GpuBufferBuilderImpl<T> where T: Texel + std::convert::From<DeviceIntRec
         }
 
         GpuBuffer {
+            used_blocks,
             data: self.data,
             size: DeviceIntSize::new(MAX_VERTEX_TEXTURE_WIDTH as i32, (len / MAX_VERTEX_TEXTURE_WIDTH) as i32),
             format: T::image_format(),
@@ -673,6 +675,9 @@ pub struct DeferredUvCopy {
 #[cfg_attr(feature = "capture", derive(Serialize))]
 #[cfg_attr(feature = "replay", derive(Deserialize))]
 pub struct GpuBuffer<T> {
+    /// Logical length before padding the last row. Older captures use the full row.
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub used_blocks: usize,
     pub data: FrameVec<T>,
     pub size: DeviceIntSize,
     pub format: ImageFormat,
@@ -764,12 +769,14 @@ impl PathEdgeBufferBuilder {
     }
 
     pub fn finalize(mut self) -> GpuBufferEdges {
+        let used_blocks = self.data.len();
         finish_row(&mut self.data);
 
         let len = self.data.len();
         assert!(len % MAX_VERTEX_TEXTURE_WIDTH == 0);
 
         GpuBuffer {
+            used_blocks,
             data: self.data,
             size: DeviceIntSize::new(MAX_VERTEX_TEXTURE_WIDTH as i32, (len / MAX_VERTEX_TEXTURE_WIDTH) as i32),
             format: GpuBufferBlockEdge::image_format(),
@@ -777,6 +784,16 @@ impl PathEdgeBufferBuilder {
             epoch: 0,
         }
     }
+}
+
+#[test]
+fn gpu_buffer_reports_unpadded_width() {
+    let memory = FrameMemory::fallback();
+    let mut builder = GpuBufferBuilderF::new(&memory, 0, FrameId::first());
+    builder.push_blocks(&[GpuBufferBlockF::EMPTY; 3]);
+    let buffer = builder.finalize(&RenderTaskGraph::new_for_testing());
+    assert_eq!(buffer.used_blocks, 3);
+    assert_eq!(buffer.data.len(), MAX_VERTEX_TEXTURE_WIDTH);
 }
 
 #[test]

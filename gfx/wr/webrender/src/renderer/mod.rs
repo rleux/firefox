@@ -771,7 +771,7 @@ pub struct Renderer {
     gpu_buffer_texture_edges_too_large: i32,
     gpu_buffer_last_data_edges: Vec<GpuBufferBlockEdge>,
     vertex_data: vertex::VertexDataRing,
-    defer_composite_tables: bool,
+    vulkan_table_uploads: bool,
 
     pipeline_info: PipelineInfo,
 
@@ -3823,6 +3823,7 @@ impl Renderer {
         dst_texture: &mut Option<Texture>,
         last_data: &mut Vec<T>,
         pbo_pool: &mut UploadBufferPool,
+        compact: bool,
     ) {
         if buffer.is_empty() {
             return;
@@ -3839,15 +3840,23 @@ impl Renderer {
         // Retaining the data is only worth it for small buffers, so anything larger
         // is treated as always dirty. Note that comparing floats means a buffer
         // containing NaN always counts as changed, which errs towards uploading.
-        let retain = buffer.data.len() <= MAX_RETAINED_GPU_BUFFER_BLOCKS;
+        // Preserve the addressing stride. A single row needs no trailing
+        // padding for either the upload or the retained comparison.
+        let mut size = buffer.size;
+        let mut data = &buffer.data[..];
+        if compact && size.height == 1 && buffer.used_blocks != 0 {
+            data = &data[..buffer.used_blocks];
+            size.width = data.len() as i32;
+        }
+        let retain = data.len() <= MAX_RETAINED_GPU_BUFFER_BLOCKS;
 
-        if retain && dst_texture.is_some() && last_data.as_slice() == &buffer.data[..] {
+        if retain && dst_texture.is_some() && last_data.as_slice() == data {
             return;
         }
 
         last_data.clear();
         if retain {
-            last_data.extend_from_slice(&buffer.data[..]);
+            last_data.extend_from_slice(data);
         } else {
             last_data.shrink_to_fit();
         }
@@ -3874,12 +3883,12 @@ impl Renderer {
             dst_texture.as_mut().unwrap(),
             DeviceIntRect {
                 min: DeviceIntPoint::zero(),
-                max: DeviceIntPoint::new(buffer.size.width, buffer.size.height),
+                max: DeviceIntPoint::new(size.width, size.height),
             },
             None,
             None,
-            buffer.data.as_ptr(),
-            buffer.data.len(),
+            data.as_ptr(),
+            data.len(),
         );
 
         uploader.flush(device);
@@ -3932,7 +3941,7 @@ impl Renderer {
         // RGB and YUV composition read source tiles and instance attributes,
         // including resolved UVs. Only offscreen targets need the frame tables.
         // Keep the last uploaded snapshots and ring slots until a consumer runs.
-        let composite_only = self.defer_composite_tables
+        let composite_only = self.vulkan_table_uploads
             && !frame.must_be_drawn()
             && device_size.is_some()
             && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
@@ -3948,6 +3957,7 @@ impl Renderer {
                 &mut self.gpu_buffer_texture_f,
                 &mut self.gpu_buffer_last_data_f,
                 &mut self.texture_upload_buffer_pool,
+                self.vulkan_table_uploads,
             );
             Self::update_gpu_buffer_texture(
                 &mut self.device,
@@ -3955,6 +3965,7 @@ impl Renderer {
                 &mut self.gpu_buffer_texture_i,
                 &mut self.gpu_buffer_last_data_i,
                 &mut self.texture_upload_buffer_pool,
+                self.vulkan_table_uploads,
             );
             Self::update_gpu_buffer_texture(
                 &mut self.device,
@@ -3962,6 +3973,7 @@ impl Renderer {
                 &mut self.gpu_buffer_texture_edges,
                 &mut self.gpu_buffer_last_data_edges,
                 &mut self.texture_upload_buffer_pool,
+                self.vulkan_table_uploads,
             );
         }
 
