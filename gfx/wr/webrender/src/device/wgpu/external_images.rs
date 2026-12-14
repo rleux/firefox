@@ -236,6 +236,9 @@ thread_local! {static RETIRED:RefCell<Vec<Rc<ExternalTextureRegistry>>>=const{Re
 thread_local! {static ACTIVE:RefCell<Vec<Weak<ExternalTextureRegistry>>>=const{RefCell::new(Vec::new())};}
 thread_local! {static NATIVE_WORK:Cell<u64>=const{Cell::new(0)};}
 thread_local! {static NATIVE_PROGRESS:Cell<bool>=const{Cell::new(false)};}
+// Only the render thread can enqueue operations or register shared views.
+// Consume the hint before polling so reentrant callbacks can set it again.
+thread_local! {static MAY_HAVE_NATIVE_WORK: Cell<bool> = const { Cell::new(false) };}
 
 pub fn native_retirement_pending(work_id: &mut u64) -> bool {
     *work_id = NATIVE_WORK.with(Cell::get);
@@ -256,6 +259,9 @@ pub fn take_native_image_progress() -> bool {
 }
 
 pub fn poll_retired_native_images() -> bool {
+    if !MAY_HAVE_NATIVE_WORK.with(|work| work.replace(false)) {
+        return false;
+    }
     let live = ACTIVE.with(|active| {
         let live = active
             .borrow()
@@ -271,7 +277,7 @@ pub fn poll_retired_native_images() -> bool {
         let _ = context.poll();
     }
     let pending = live.iter().any(|context| context.pending_work());
-    pending
+    let pending = pending
         | RETIRED.with(|retired| {
             let contexts = retired.borrow().clone();
             for context in &contexts {
@@ -282,7 +288,11 @@ pub fn poll_retired_native_images() -> bool {
                 .borrow_mut()
                 .retain(|context| !context.in_flight.borrow().is_empty());
             contexts.iter().any(|context| context.pending_work())
-        })
+        });
+    if pending {
+        MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
+    }
+    pending
 }
 
 /// Called after hosts are cleared, before render-thread callback infrastructure is torn down.
@@ -346,7 +356,11 @@ impl ExternalTextureRegistry {
             frame_active: Cell::new(false),
             checkpoint: Cell::new(false),
         });
-        ACTIVE.with(|active| active.borrow_mut().push(Rc::downgrade(&context)));
+        ACTIVE.with(|active| {
+            let mut active = active.borrow_mut();
+            active.retain(|weak| weak.strong_count() != 0);
+            active.push(Rc::downgrade(&context));
+        });
         Ok(context)
     }
     #[cfg(test)]
@@ -472,6 +486,7 @@ impl ExternalTextureRegistry {
         self.shared_views
             .borrow_mut()
             .insert(id, (image.clone(), opaque));
+        MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
         NATIVE_WORK.with(|work| work.set(work.get().wrapping_add(1)));
         Ok(ExternalTextureHandle(u64::from(id)))
     }
@@ -626,6 +641,7 @@ impl ExternalTextureRegistry {
                 let commands = self.barrier(image, true)?;
                 self.commands.borrow_mut().push(commands);
                 self.waits.borrow_mut().push((ready.clone(), value));
+                MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
                 self.operations.borrow_mut().push(Operation {
                     image: image.clone(),
                     initial,
@@ -681,6 +697,7 @@ impl ExternalTextureRegistry {
                     let commands = self.barrier(image, true)?;
                     self.commands.borrow_mut().push(commands);
                     self.binary_waits.borrow_mut().push(wait);
+                    MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
                     self.operations.borrow_mut().push(Operation {
                         image: image.clone(),
                         initial: action == Prepare::RecordFirstAcquire,
@@ -732,6 +749,7 @@ impl ExternalTextureRegistry {
         self.signals
             .borrow_mut()
             .push((image.released.clone(), value));
+        MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
         self.operations.borrow_mut().push(Operation {
             image: image.clone(),
             initial: false,
@@ -918,6 +936,7 @@ impl ExternalTextureRegistry {
         }
         // No fallible operation after the native submit can bypass native retention.
         if outcome.may_be_in_flight {
+            MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
             self.in_flight.borrow_mut().push_back(InFlight {
                 point,
                 submission: submitted_index.unwrap_or(0),
@@ -1087,6 +1106,7 @@ impl ExternalTextureRegistry {
         if self.views.borrow().is_empty() && !self.pending_work() {
             return;
         }
+        MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
         self.checkpoint.set(true);
         let mut images = HashMap::new();
         for view in self.views.borrow().values() {
@@ -1102,6 +1122,7 @@ impl ExternalTextureRegistry {
         let _ = self.flush_idle();
         let _ = self.poll();
         if !self.in_flight.borrow().is_empty() {
+            MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
             RETIRED.with(|retired| retired.borrow_mut().push(self.clone()));
         }
     }
