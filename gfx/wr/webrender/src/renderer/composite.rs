@@ -593,7 +593,8 @@ impl Renderer {
         let cap = composite_state.tiles.len();
         let mut segment_builder = SegmentBuilder::new();
         let mut tile_index_to_layer_index = vec![None; composite_state.tiles.len()];
-        let mut full_render_occlusion = occlusion::FrontToBackBuilder::with_capacity(cap, cap);
+        let mut full_render_occlusion = (layer_mode == LayerMode::Swapchains)
+            .then(|| occlusion::FrontToBackBuilder::with_capacity(cap, cap));
         let mut layer_compositor_frame_state = LayerCompositorFrameState{
             tile_states: FastHashMap::default(),
             external_content_surfaces: Vec::new(),
@@ -943,7 +944,10 @@ impl Renderer {
                 }
             }
 
-            // Caluclate actual visible tile's rects
+            // Only OS layers need visibility for the full frame before damage clipping.
+            let Some(full_render_occlusion) = full_render_occlusion.as_mut() else {
+                continue;
+            };
 
             let is_opaque = tile.kind == TileKind::Opaque;
 
@@ -1039,7 +1043,7 @@ impl Renderer {
         assert_eq!(swapchain_layers.len(), input_layers.len());
 
         // Recalculate dirty rect for layer compositor
-        if layer_mode == LayerMode::Swapchains {
+        if let Some(full_render_occlusion) = full_render_occlusion {
             // Set visible rests of current frame to each tile's CompositeTileState.
             for item in full_render_occlusion
             .opaque_items()
