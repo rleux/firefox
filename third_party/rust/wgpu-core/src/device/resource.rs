@@ -78,6 +78,7 @@ pub(crate) struct CommandIndices {
     ///
     /// [`last_successful_submission_index`]: Device::last_successful_submission_index
     pub(crate) active_submission_index: hal::FenceValue,
+    pub(crate) wr_present_ready: Option<crate::track::TrackerIndex>,
     pub(crate) next_acceleration_structure_build_command_index: u64,
 }
 
@@ -703,6 +704,7 @@ impl Device {
                     rank::DEVICE_COMMAND_INDICES,
                     CommandIndices {
                         active_submission_index: 0,
+                        wr_present_ready: None,
                         // By starting at one, we can put the result in a NonZeroU64.
                         next_acceleration_structure_build_command_index: 1,
                     },

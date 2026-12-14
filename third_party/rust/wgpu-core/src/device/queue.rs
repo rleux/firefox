@@ -129,7 +129,7 @@ impl Queue {
         texture: &Arc<Texture>,
     ) -> Result<(), DeviceError> {
         let snatch_guard = self.device.snatchable_lock.read();
-        let submission = self.allocate_submission(snatch_guard)?;
+        let mut submission = self.allocate_submission(snatch_guard)?;
         let device = &self.device;
         let acquired_image_submitted = device.backend() == wgt::Backend::Vulkan
             && matches!(
@@ -145,6 +145,17 @@ impl Queue {
                 .first()
                 .is_some_and(|mip| mip.check(0..1).is_some())
         };
+
+        // The last successful submission stored and transitioned this exact
+        // WR image. A fresh acquisition cannot pass the submitted check even
+        // if its tracker index was recycled. Exclude pending queue writes.
+        if !needs_clear && acquired_image_submitted
+            && submission.command_index_guard.wr_present_ready == Some(texture.tracker_index())
+            && !texture.desc.usage.contains(wgt::TextureUsages::COPY_DST)
+        {
+            submission.command_index_guard.wr_present_ready = None;
+            return Ok(());
+        }
 
         let mut pending_writes = self.pending_writes.lock();
 
@@ -855,6 +866,8 @@ pub(crate) struct PendingSubmission<'a> {
     /// requires that the list contains no duplicates, so we store them in a
     /// `HashMap` keyed by `SurfaceTexture` address.
     surface_textures: FastHashMap<*const Texture, Arc<Texture>>,
+
+    wr_present: Option<crate::track::TrackerIndex>,
 
     /// The index this submission has been assigned.
     pub index: SubmissionIndex,
@@ -1744,6 +1757,9 @@ impl Queue {
 
                             cmd_buf_data
                                 .set_acceleration_structure_dependencies(&submission.snatch_guard);
+                            if command_buffers.len() == 1 {
+                                submission.wr_present = cmd_buf_data.presented_surface;
+                            }
                             cmd_buf_data.into_baked_commands()
                         }
                         Err(err) => {
@@ -2012,6 +2028,7 @@ impl Queue {
             snatch_guard,
             executions: Vec::new(),
             surface_textures: FastHashMap::default(),
+            wr_present: None,
             index,
         };
 
@@ -2041,7 +2058,8 @@ impl Queue {
         let PendingSubmission {
             queue: _,
             snatch_guard,
-            command_index_guard,
+            mut command_index_guard,
+            wr_present,
             mut executions,
             mut surface_textures,
             index: submit_index,
@@ -2129,6 +2147,7 @@ impl Queue {
                 )
             }
             .map_err(|e| self.device.handle_hal_error(e))?;
+            command_index_guard.wr_present_ready = wr_present;
             for image_submitted in submitted {
                 image_submitted.store(true, Ordering::Relaxed);
             }
