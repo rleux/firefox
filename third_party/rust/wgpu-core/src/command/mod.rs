@@ -1199,6 +1199,8 @@ impl CommandEncoder {
                             timestamp_writes,
                             occlusion_query_set,
                             multiview_mask,
+                            #[cfg(all(vulkan, feature = "std"))]
+                            cmd_buf_data.flushed_host_writes,
                         );
                         match res.as_ref() {
                             Err(err) => {
@@ -1479,6 +1481,8 @@ impl CommandEncoder {
     /// real host writes completed and flushed before submission, with prior GPU
     /// accesses finished before those writes. Commands must not synthesize
     /// MAP_WRITE states or access these mappings concurrently with GPU execution.
+    /// Resources referenced by render bundles must remain live through finish,
+    /// including unused bindings tracked in the bundle's usage scope.
     /// If supplied, the acquired surface is presented immediately after this
     /// command buffer, the only one in the submission.
     pub unsafe fn finish_with_flushed_host_writes(

@@ -275,6 +275,7 @@ impl RenderDevice {
         };
         let previous = self.pass.take();
         self.pass = Some(Pass {
+            deferred: None,
             color: target,
             depth: None,
             level: target_level,

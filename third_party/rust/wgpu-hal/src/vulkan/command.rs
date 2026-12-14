@@ -185,6 +185,16 @@ impl super::CommandEncoder {
         }
     }
 
+    fn reset_bundle_bindings(&mut self) {
+        self.wr_bound_page = None;
+        self.wr_heap_mode = false;
+        if self.wr_heap_device.is_some() {
+            for group in &mut self.wr_groups {
+                group.clear();
+            }
+        }
+    }
+
     /// Whether this pass permits a leaf secondary buffer without query inheritance.
     pub fn supports_cached_render_bundles(&self) -> bool {
         self.render_bundle_key.is_some() && self.active_queries == 0
@@ -244,6 +254,7 @@ impl super::CommandEncoder {
             };
         }
         let primary = mem::replace(&mut self.active, bundle.raw);
+        self.reset_bundle_bindings();
         self.viewport_scissor.invalidate();
         unsafe { self.restore_bundle_dynamic_state(key) };
         Ok(Some((bundle, primary)))
@@ -261,6 +272,7 @@ impl super::CommandEncoder {
     ) -> Result<(), crate::DeviceError> {
         debug_assert_eq!(self.active, bundle.raw);
         self.active = primary;
+        self.reset_bundle_bindings();
         self.viewport_scissor.invalidate();
         if successful {
             unsafe { self.device.raw.end_command_buffer(bundle.raw) }
@@ -289,6 +301,7 @@ impl super::CommandEncoder {
                 .raw
                 .cmd_execute_commands(self.active, &[bundle.raw]);
             // Vulkan makes primary state undefined after executing secondary commands.
+            self.reset_bundle_bindings();
             self.viewport_scissor.invalidate();
             self.restore_bundle_dynamic_state(bundle.key);
         }

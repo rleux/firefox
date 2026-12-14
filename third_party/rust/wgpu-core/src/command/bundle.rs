@@ -1548,7 +1548,7 @@ pub struct RenderBundle {
     discard_hal_labels: bool,
     bindings_validated_generation: AtomicUsize,
     #[cfg(all(vulkan, feature = "std"))]
-    native_eligible: bool,
+    pub(super) native_eligible: bool,
     // Bounded to one render-pass/dynamic-state key; other configurations keep CPU replay.
     #[cfg(all(vulkan, feature = "std"))]
     native_bundle: std::sync::OnceLock<Option<Arc<CachedVulkanBundle>>>,

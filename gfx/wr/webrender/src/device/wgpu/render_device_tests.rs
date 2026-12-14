@@ -2415,3 +2415,73 @@ fn native_backend_pass_defaults_reset_scissor_and_keep_cropped_viewport() {
     device.deinit();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
 }
+
+#[cfg(all(target_os = "linux", feature = "debugger"))]
+#[test]
+#[ignore = "Requires X11, Vulkan descriptor heaps, primary mapping and validation"]
+fn window_replay_tracks_instances_bindings_and_clear_order() {
+    use super::super::{Options, X11Window};
+    use crate::gpu_types::CompositeInstance;
+
+    super::super::tests::validation_logging();
+    let errors = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut native = RenderDevice::new_windowed(&Options {
+        window: Some(Rc::new(unsafe { X11Window::new() })),
+        validation: true,
+        descriptor_heap: true,
+        primary_mapping: Some(true),
+        ..Default::default()
+    }).unwrap();
+    assert!(native.owner.descriptor_heap_enabled());
+    let size = DeviceIntSize::new(64, 48);
+    let rect = DeviceRect::from_size(size.to_f32());
+    let projection = Transform3D::ortho(0., 64., 0., 48., -1., 1.);
+    let mut texture = |color: [u8; 4]| {
+        let t = native.create_texture(
+            ImageBufferKind::Texture2D, ImageFormat::RGBA8, 1, 1, TextureFilter::Nearest, None,
+        );
+        native.upload_texture_immediate(&t, &color).unwrap();
+        t
+    };
+    let red = texture([255, 0, 0, 255]);
+    let green = texture([0, 255, 0, 255]);
+    for frame in 0..24 {
+        assert!(GpuBackend::prepare_readback(&mut native).unwrap());
+        native.begin_frame().unwrap();
+        native.begin_render_pass(&pass(size)).unwrap();
+        let tile = |clip| CompositeInstance::new(
+            rect, clip, api::PremultipliedColorF::WHITE, (false, false), None,
+        );
+        native.indexed_tiles(&[&red], &[tile(rect)], &projection, RenderState::default()).unwrap();
+        let width = 8 + frame;
+        let clip = DeviceRect::from_size(DeviceSize::new(width as f32, 48.));
+        let overlay = if frame == 15 { &red } else { &green };
+        native.indexed_tiles(&[overlay], &[tile(clip)], &projection, RenderState::default()).unwrap();
+        if frame == 19 {
+            native.clear_target(Some([0., 0., 1., 1.]), None, None).unwrap();
+        }
+        native.end_render_pass(StoreOp::Store).unwrap();
+        native.end_frame().unwrap();
+        let mut row = [0; 64 * 4];
+        native.capture_into(
+            native.textures.output().unwrap(),
+            DeviceIntRect::from_size(DeviceIntSize::new(64, 1)),
+            ImageFormat::BGRA8, &mut row,
+        ).unwrap();
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            let expected = if frame == 19 { [255, 0, 0, 255] }
+                else if frame != 15 && x < width { [0, 255, 0, 255] }
+                else { [0, 0, 255, 255] };
+            assert_eq!(pixel, expected, "frame {frame}, x {x}");
+        }
+    }
+    let stats = native.owner.raw_device().wr_descriptor_heap_stats().unwrap();
+    if stats.diagnostics_enabled {
+        assert!(stats.heap_draws > 0 && stats.heap_draws < 48, "{:?}", stats);
+    }
+    native.delete_texture(red);
+    native.delete_texture(green);
+    native.deinit();
+    assert!(native.failure().is_none());
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), errors);
+}

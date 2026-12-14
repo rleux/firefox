@@ -24,6 +24,9 @@ use std::{
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
+#[path = "replay.rs"]
+mod replay;
+use replay::Replay;
 #[path = "indexed_tiles.rs"]
 mod indexed_tiles;
 use indexed_tiles::TileCache;
@@ -31,7 +34,7 @@ use indexed_tiles::TileCache;
 mod primitive_pass;
 use primitive_pass::PrimitivePipelines;
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 enum DrawGeometry {
     Quad,
     Custom {
@@ -40,7 +43,7 @@ enum DrawGeometry {
     },
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 struct Draw {
     pipeline: Arc<DrawPipeline>,
     bindings: Arc<core::binding_model::BindGroup>,
@@ -92,7 +95,7 @@ struct InlineDrawState {
     quad_bound: bool,
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 struct InstanceSlice {
     buffer: Arc<core::resource::Buffer>,
     offset: u64,
@@ -438,6 +441,7 @@ struct Pass {
     started: bool,
     native: Option<core::command::RenderPass>,
     state: InlineDrawState,
+    deferred: Option<Vec<Draw>>,
     #[cfg(test)]
     pending: Vec<PassCommand>,
 }
@@ -465,6 +469,7 @@ pub(in crate::device) struct RenderDevice {
     pass: Option<Pass>,
     samplers: Samplers,
     tiles: TileCache,
+    replay: Replay,
     primitives: PrimitivePipelines,
     bindings: BindingCache,
     projections: ProjectionCache,
@@ -555,6 +560,7 @@ impl RenderDevice {
             pass: None,
             samplers,
             tiles: TileCache::default(),
+            replay: Replay::default(),
             primitives: PrimitivePipelines::default(),
             bindings: BindingCache::default(),
             projections: ProjectionCache::default(),
@@ -624,6 +630,7 @@ impl RenderDevice {
                 self.pending_mipmaps.clear();
                 self.copy_scratch = None;
                 self.tiles = TileCache::default();
+                self.replay = Replay::default();
                 self.primitives = PrimitivePipelines::default();
                 self.ordered_commands.clear();
                 #[cfg(target_os = "linux")]
@@ -696,6 +703,7 @@ impl RenderDevice {
         self.output_instances.seal(&mut self.instance_pool);
         self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
         // These private commands use only unmapped, completed-before-reuse WR upload pages.
+        // Bundles retain only WR-owned buffers and bindings, never transient imports.
         Some(unsafe { encoder.finish_with_flushed_host_writes(&wgt::CommandBufferDescriptor::default(), surface) })
     }
 
@@ -854,6 +862,7 @@ impl RenderDevice {
         self.programs.unbind();
         self.vertex_arrays.unbind();
         self.bindings.retire(self.frame.0);
+        self.replay.retire(self.frame.0);
         self.textures.begin_frame(self.frame);
         Ok(self.frame)
     }
@@ -929,7 +938,11 @@ impl RenderDevice {
         let viewport = viewport.unwrap_or_else(|| bounds(&color));
         self.textures.clear_color_bindings();
         let target_bounds = bounds(&color);
+        let deferred = (self.surface.is_some() && depth.is_none() && viewport == target_bounds
+            && matches!(descriptor.target, DrawTarget::Default { .. }))
+            .then(|| self.replay.take_scratch());
         self.pass = Some(Pass {
+            deferred,
             color,
             depth,
             viewport,
@@ -963,6 +976,9 @@ impl RenderDevice {
             return Ok(());
         }
         self.ensure_render_pass()?;
+        if self.pass.as_ref().unwrap().deferred.is_some() {
+            self.flush_deferred(true);
+        }
         let pass = self.pass.as_mut().unwrap();
         let mut native = pass.native.take().unwrap();
         native.set_depth_store_op(if depth_store == StoreOp::Discard {
@@ -1076,6 +1092,14 @@ impl RenderDevice {
 
     fn record_draw(&mut self, draw: Draw) -> Result<()> {
         self.ensure_render_pass()?;
+        if self.pass.as_ref().unwrap().deferred.is_some() {
+            self.flush_deferred(false);
+        }
+        self.record_inline(draw);
+        Ok(())
+    }
+
+    fn record_inline(&mut self, draw: Draw) {
         let pass = self.pass.as_mut().unwrap();
         #[cfg(test)]
         pass.pending.push(PassCommand::Draw(draw.clone()));
@@ -1153,7 +1177,6 @@ impl RenderDevice {
             } else {
                 native.draw(draw.count, draw.instance_count, draw.first, 0);
             }
-        Ok(())
     }
     fn clear_command(
         pass: &Pass,
@@ -1189,6 +1212,7 @@ impl RenderDevice {
         let rect = rect.map(|r| r.cast_unit()).unwrap_or(pass.bounds);
         if let Some(clear) = Self::clear_command(pass, rect, color, depth)? {
             self.ensure_render_pass()?;
+            self.flush_deferred(false);
             Self::record_clear(self.pass.as_mut().unwrap(), clear);
         }
         Ok(())
@@ -1370,7 +1394,11 @@ impl RenderDevice {
             instance_count: instances as u32,
             scissor,
         };
-        self.record_draw(draw)
+        if transient {
+            self.record_draw(draw)
+        } else {
+            self.record_composite(draw)
+        }
     }
     pub fn upload_texture_region(
         &mut self,
