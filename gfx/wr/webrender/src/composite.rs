@@ -709,6 +709,8 @@ pub struct CompositeState {
     // it gives us the ability to partial present for any non-scroll
     // case as a simple win (e.g. video, animation etc).
     pub dirty_rects_are_valid: bool,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub moved_scrollbar: bool,
     /// The kind of compositor for picture cache tiles (e.g. drawn by WR, or OS compositor)
     pub compositor_kind: CompositorKind,
     /// List of registered occluders
@@ -749,6 +751,7 @@ impl CompositeState {
             tiles: memory.new_vec(),
             z_generator: ZBufferIdGenerator::new(max_depth_ids),
             dirty_rects_are_valid,
+            moved_scrollbar: false,
             compositor_kind,
             occluders: Occluders::new(memory),
             descriptor: CompositeDescriptor::empty(),

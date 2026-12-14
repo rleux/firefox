@@ -1812,6 +1812,13 @@ fn prepare_tiled_picture_surface(
 
     for (sub_slice_index, sub_slice) in tile_cache.sub_slices.iter_mut().enumerate() {
         for tile in sub_slice.tiles.values_mut() {
+            // Eviction or later invalidation must repaint the full item at its new position.
+            if let Some(y) = &mut tile.scrollbar_source_y {
+                if !tile.cached_surface.is_valid {
+                    *y = tile.cached_surface.current_descriptor.local_valid_rect.min.y;
+                    tile.cached_surface.local_dirty_rect = tile.cached_surface.current_descriptor.local_valid_rect;
+                }
+            }
             // Ensure that the dirty rect doesn't extend outside the local valid rect.
             tile.cached_surface.local_dirty_rect = tile.cached_surface.local_dirty_rect
                 .intersection(&tile.cached_surface.current_descriptor.local_valid_rect)
@@ -2097,7 +2104,13 @@ fn prepare_tiled_picture_surface(
             let composite_tile = CompositeTile {
                 kind: tile_kind(&surface, is_opaque),
                 surface,
-                local_rect: tile.cached_surface.local_rect,
+                local_rect: match tile.scrollbar_source_y {
+                    Some(y) => {
+                        let dy = tile.cached_surface.current_descriptor.local_valid_rect.min.y - y;
+                        tile.cached_surface.local_rect.translate(euclid::vec2(0.0, dy))
+                    }
+                    None => tile.cached_surface.local_rect,
+                },
                 local_valid_rect: tile.cached_surface.current_descriptor.local_valid_rect,
                 local_dirty_rect: tile.cached_surface.local_dirty_rect,
                 device_clip_rect,

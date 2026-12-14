@@ -3933,7 +3933,7 @@ impl Renderer {
         #[cfg(not(target_os = "android"))]
         let _gm = self.gpu_profiler.start_marker("draw frame");
 
-        if frame.passes.is_empty() {
+        if frame.is_nop() {
             frame.has_been_rendered = true;
             return;
         }

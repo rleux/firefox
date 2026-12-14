@@ -292,6 +292,9 @@ pub struct Tile {
     pub cached_surface: CachedSurface,
     /// Raster-space rect for this tile, cached to avoid recomputing per primitive.
     pub local_raster_rect: RasterRect,
+    // Source position in the retained texture for a single moving scrollbar item.
+    pub scrollbar_source_y: Option<f32>,
+    scrollbar_candidate: bool,
 }
 
 impl Tile {
@@ -311,6 +314,8 @@ impl Tile {
             z_id: ZBufferId::invalid(),
             cached_surface: CachedSurface::new(),
             local_raster_rect: RasterRect::zero(),
+            scrollbar_source_y: None,
+            scrollbar_candidate: false,
         }
     }
 
@@ -508,6 +513,41 @@ impl Tile {
             .intersection(&device_rect)
             .unwrap_or_else(DeviceRect::zero);
 
+        if self.scrollbar_candidate || self.scrollbar_source_y.is_some() {
+            let surface = &self.cached_surface;
+            let prev = &surface.prev_descriptor;
+            let curr = &surface.current_descriptor;
+            let rect = curr.local_valid_rect;
+            let eligible = mem::take(&mut self.scrollbar_candidate)
+                && matches!(state.composite_state.compositor_kind, CompositorKind::Draw { max_partial_present_rects: 0 })
+                && surface.background_color.is_none()
+                && curr.prims.len() == 1 && curr.prims[0].dep_count == 0
+                && curr.prims[0].prim_clip_box == rect;
+            if eligible && self.scrollbar_source_y.is_some() && surface.is_valid
+                && !ctx.invalidate_all && !self.is_opaque && prev.prims.len() == 1
+                && matches!(self.surface, Some(TileSurface::Texture {
+                    descriptor: SurfaceTextureDescriptor::TextureCache { handle: Some(_) }
+                }))
+                && curr.prims[0].prim_uid == prev.prims[0].prim_uid
+                && rect.min.x == prev.local_valid_rect.min.x
+                && rect.size() == prev.local_valid_rect.size()
+                && prev.prims[0].dep_count == 0
+            {
+                if rect.min.y != prev.local_valid_rect.min.y {
+                    state.composite_state.dirty_rects_are_valid = false;
+                    state.composite_state.moved_scrollbar = true;
+                }
+                return;
+            }
+            // Establish the anchor with a real repaint even when the previous
+            // ineligible raster happened to have identical quantized bounds.
+            if (eligible && self.scrollbar_source_y.is_none())
+                || self.scrollbar_source_y.is_some_and(|y| y != prev.local_valid_rect.min.y)
+            {
+                self.invalidate(None, InvalidationReason::Content);
+            }
+            self.scrollbar_source_y = eligible.then_some(rect.min.y);
+        }
         // Invalidate the tile based on the content changing.
         self.update_content_validity(ctx, state, frame_context);
     }
@@ -3139,6 +3179,15 @@ impl TileCacheInstance {
         //   (tile_pos - prim_min) / prim_size. Any position or size change
         //   shifts the UV mapping even if the tile stays fully covered.
 
+        let scrollbar_candidate = self.slice_flags.contains(SliceFlags::IS_SCROLLBAR)
+            && on_picture_surface
+            && matches!(prim_instance.kind, PrimitiveKind::NormalBorder { .. })
+            && self.local_to_raster == ScaleOffset::identity()
+            && self.raster_to_device == ScaleOffset::identity()
+            && prim_info.clips.is_empty()
+            && self.corners_cache.matches_integer_rect(prim_info.prim_scratch, prim_info.prim_clip_box)
+            && self.corners_cache.matches_integer_rect(prim_info.cov_scratch, prim_info.prim_clip_box);
+
         // For each affected tile, record the primitive dependencies.
         for y in p0.y .. p1.y {
             for x in p0.x .. p1.x {
@@ -3146,6 +3195,10 @@ impl TileCacheInstance {
                 let key = TileOffset::new(x, y);
                 let tile = sub_slice.tiles.get_mut(&key).expect("bug: no tile");
 
+                if self.slice_flags.contains(SliceFlags::IS_SCROLLBAR) {
+                    tile.scrollbar_candidate = scrollbar_candidate
+                        && tile.cached_surface.local_rect.contains_box(&prim_info.prim_clip_box);
+                }
                 tile.add_prim_dependency(
                     &prim_info,
                     &self.corners_cache,
@@ -3402,10 +3455,16 @@ impl TileCacheInstance {
             compare_cache: &mut self.compare_cache,
         };
 
+        // Effects which sample a tile need raster dirtiness for dependency tracking.
+        let allow_scrollbar_reuse = self.slice_flags.contains(SliceFlags::IS_SCROLLBAR)
+            && self.backdrop_samples.is_empty()
+            && self.deferred_dirty_tests.is_empty()
+            && self.mix_blend_pic_rects.is_empty();
         // Step through each tile and invalidate if the dependencies have changed. Determine
         // the current opacity setting and whether it's changed.
         for sub_slice in &mut self.sub_slices {
             for tile in sub_slice.tiles.values_mut() {
+                tile.scrollbar_candidate &= allow_scrollbar_reuse;
                 tile.update_dirty_and_valid_rects(&ctx, &mut state, frame_context);
             }
         }
