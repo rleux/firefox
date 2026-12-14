@@ -2305,6 +2305,7 @@ pub(super) fn encode_render_pass(
     mut timestamp_writes: Option<PassTimestampWrites>,
     occlusion_query_set: Option<Arc<QuerySet>>,
     multiview_mask: Option<NonZeroU32>,
+    #[cfg(all(vulkan, feature = "std"))] wr_commands: bool,
 ) -> Result<(), RenderPassError> {
     let pass_scope = PassErrorScope::Pass;
 
@@ -2326,6 +2327,7 @@ pub(super) fn encode_render_pass(
     parent_state.tracker.buffers.set_size(indices.buffers.size());
     parent_state.tracker.textures.set_size(indices.textures.size());
 
+    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
     let mut prepared_scope = if candidate {
         (|| -> Result<Option<UsageScope<'_>>, RenderPassErrorInner> {
             let mut scope = device.new_usage_scope();
@@ -2334,6 +2336,21 @@ pub(super) fn encode_render_pass(
             let mut dirty = false;
             for (position, command) in base.commands.iter().enumerate() {
                 match command {
+                    #[cfg(all(vulkan, feature = "std"))]
+                    ArcRenderCommand::ExecuteBundle(bundle)
+                        if wr_commands && base.commands.len() == 1 && bundle.native_eligible =>
+                    {
+                        // WR holds the bundle resources live through finish. Prepare their
+                        // transitions before the pass so the encoder can stay open for present.
+                        bundle.same_device(device)?;
+                        let state = bundle.state()?;
+                        unsafe { scope.merge_render_bundle(&state.used)?; }
+                        for action in &bundle.texture_memory_init_actions {
+                            pending_discard_init_fixups.extend(
+                                parent_state.texture_memory_actions.register_init_action(action, None),
+                            );
+                        }
+                    }
                     ArcRenderCommand::SetBindGroup { index, bind_group, .. } => {
                         if let Some(slot) = bound.get_mut(*index as usize) {
                             *slot = bind_group.as_ref().map(|g| Arc::as_ptr(g) as usize);
@@ -2399,7 +2416,6 @@ pub(super) fn encode_render_pass(
         None
     };
     let forward = prepared_scope.is_some();
-    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
     if let Some(scope) = &prepared_scope {
         for &(position, used) in scope.prepared_groups.values() {
             if used {
@@ -3751,14 +3767,12 @@ fn execute_bundle(
             bundle.buffer_init_complete.store(true, Ordering::Release);
         }
     }
-    for action in bundle.texture_memory_init_actions.iter() {
-        state.pass.pending_discard_init_fixups.extend(
-            state
-                .pass
-                .base
-                .texture_memory_actions
-                .register_init_action(action, None),
-        );
+    if !state.resources_prepared {
+        for action in &bundle.texture_memory_init_actions {
+            state.pass.pending_discard_init_fixups.extend(
+                state.pass.base.texture_memory_actions.register_init_action(action, None),
+            );
+        }
     }
 
     unsafe {
@@ -3779,8 +3793,8 @@ fn execute_bundle(
         }
     })?;
 
-    unsafe {
-        state.pass.scope.merge_render_bundle(&bundle_state.used)?;
+    if !state.resources_prepared {
+        unsafe { state.pass.scope.merge_render_bundle(&bundle_state.used)?; }
     };
     state.reset_bundle();
     Ok(())

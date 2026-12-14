@@ -191,6 +191,7 @@ impl wr::GpuBackend for RenderDevice {
             .drain()
             .and_then(|_| self.surface.as_mut().unwrap().pause(paused));
         if result.is_ok() {
+            self.replay = Replay::default();
             self.capture_pending = false;
             self.capture_this_frame = false;
         }
@@ -213,6 +214,7 @@ impl wr::GpuBackend for RenderDevice {
             drained.and_then(|_| self.surface.as_mut().unwrap().replace(window, options))
         };
         if result.is_ok() {
+            self.replay = Replay::default();
             self.capture_pending = false;
             self.capture_this_frame = false;
             self.textures.set_output(None);
@@ -867,6 +869,7 @@ impl wr::GpuBackend for RenderDevice {
         self.pending_mipmaps.clear();
         self.copy_scratch = None;
         self.tiles = TileCache::default();
+        self.replay = Replay::default();
         self.primitives = PrimitivePipelines::default();
         self.skipped_pass = false;
         if self.failure.get().is_none() {

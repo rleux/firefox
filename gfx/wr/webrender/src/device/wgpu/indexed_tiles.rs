@@ -152,7 +152,7 @@ impl RenderDevice {
             Some(projection) => (projection, Some(bindings)),
             None => (bindings, None),
         };
-        self.record_draw(Draw {
+        self.record_composite(Draw {
             pipeline,
             bindings,
             tile_textures,
