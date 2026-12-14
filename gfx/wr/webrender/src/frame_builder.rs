@@ -1578,7 +1578,7 @@ impl Frame {
         // is the case, we can consider the frame a nop (higher level checks
         // test if a composite is needed due to picture cache surfaces moving
         // or external surfaces being updated).
-        self.passes.is_empty()
+        self.passes.is_empty() && !self.composite_state.moved_scrollbar
     }
 }
 

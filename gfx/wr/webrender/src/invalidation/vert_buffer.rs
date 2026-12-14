@@ -208,6 +208,20 @@ impl CornersCache {
         }
     }
 
+    pub fn matches_integer_rect(&self, range: VertRange, rect: PictureRect) -> bool {
+        match &self.cached_mapping {
+            CoordinateSpaceMapping::Local => {}
+            CoordinateSpaceMapping::ScaleOffset(t) if t.scale.x == 1.0 && t.scale.y == 1.0 => {}
+            _ => return false,
+        }
+        if range.count != 2 || rect.is_empty() || rect.round() != rect {
+            return false;
+        }
+        let start = range.offset as usize;
+        self.unquantized[start] == rect.min.cast_unit()
+            && self.unquantized[start + 1] == rect.max.cast_unit()
+    }
+
     /// Quantize corners at `scratch_range` from the scratch buffer into `dst`.
     /// Returns a VertRange into `dst`, or INVALID if `scratch_range` is invalid.
     pub fn push_verts(&self, scratch_range: VertRange, dst: &mut Vec<i32>) -> VertRange {
