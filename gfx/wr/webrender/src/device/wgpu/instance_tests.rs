@@ -449,3 +449,51 @@ fn instance_pool_reuses_only_completed_mappings() {
     reused.buffer.unmap();
     assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
 }
+
+#[test]
+#[ignore = "Requires Vulkan primary mapping and Khronos validation"]
+fn output_pages_follow_acquired_images_without_waiting() {
+    use ash::vk::{Handle, Image as VkImage};
+
+    let owner = device();
+    assert!(owner.features().contains(wgt::Features::MAPPABLE_PRIMARY_BUFFERS));
+    let before = VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let mut pool = InstancePool::default();
+    let mut arena = InstanceArena::default();
+    let mut buffers = Vec::new();
+    for id in 1..=3 {
+        arena.image = Some(VkImage::from_raw(id));
+        let slice = arena.append(&owner, &mut pool, &[0; 152]).unwrap();
+        assert_eq!(slice.offset, 0);
+        buffers.push(slice.buffer);
+        arena.seal(&mut pool);
+    }
+    assert!(pool.take(InstanceArena::PAGE_SIZE).is_none());
+    arena.image = Some(VkImage::from_raw(1));
+    let extra = arena.append(&owner, &mut pool, &[1; 152]).unwrap();
+    assert!(!Arc::ptr_eq(&extra.buffer, &buffers[0]));
+    arena.seal(&mut pool);
+    let index = owner.submit(&[]).unwrap();
+    pool.submitted();
+    owner.wait_for(index).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.outputs.iter().any(|p| p.ready.as_ref().unwrap().load(Ordering::Acquire) == 0) {
+        owner.poll().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    assert_eq!(pool.outputs.len(), 3);
+    assert_eq!(pool.reusable.len(), 1);
+    for id in [3, 1, 2] {
+        arena.image = Some(VkImage::from_raw(id));
+        let slice = arena.append(&owner, &mut pool, &[2; 152]).unwrap();
+        assert!(Arc::ptr_eq(&slice.buffer, &buffers[id as usize - 1]));
+        assert_eq!(slice.offset, 0);
+        let next = arena.append(&owner, &mut pool, &[3; 152]).unwrap();
+        assert!(Arc::ptr_eq(&slice.buffer, &next.buffer));
+        assert_eq!(next.offset, 152);
+        arena.seal(&mut pool);
+    }
+    assert!(pool.outputs.is_empty());
+    assert_eq!(pool.retained_bytes, 4 * InstanceArena::PAGE_SIZE);
+    assert_eq!(VALIDATION_ERRORS.load(Ordering::Relaxed), before);
+}

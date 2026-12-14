@@ -145,7 +145,9 @@ impl RenderDevice {
                 group
             }
         };
-        let slice = self.instances.append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
+        let slice = self.instances
+            .for_draw(&mut self.output_instances, pass, self.surface.is_some())
+            .append(&self.owner, &mut self.instance_pool, as_bytes(instances))?;
         let (bindings, tile_textures) = match projection_group {
             Some(projection) => (projection, Some(bindings)),
             None => (bindings, None),

@@ -100,6 +100,7 @@ struct InstanceSlice {
 }
 
 struct InstancePage {
+    image: Option<ash::vk::Image>,
     buffer: Arc<core::resource::Buffer>,
     ready: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
@@ -107,13 +108,17 @@ struct InstancePage {
 struct InstancePool {
     pending: Vec<InstancePage>,
     reusable: Vec<InstancePage>,
+    outputs: Vec<InstancePage>,
     retained_bytes: u64,
     max_bytes: u64,
 }
 
 impl Default for InstancePool {
     fn default() -> Self {
-        Self { pending: Vec::new(), reusable: Vec::new(), retained_bytes: 0, max_bytes: 8 * 1024 * 1024 }
+        Self {
+            pending: Vec::new(), reusable: Vec::new(), outputs: Vec::new(),
+            retained_bytes: 0, max_bytes: 8 * 1024 * 1024,
+        }
     }
 }
 
@@ -138,6 +143,29 @@ impl InstancePool {
         Some(page)
     }
 
+    fn take_output(&mut self, image: &mut Option<ash::vk::Image>) -> Option<InstancePage> {
+        if self.pending.iter().any(|p| p.image == *image) {
+            *image = None;
+            return self.take(InstanceArena::PAGE_SIZE);
+        }
+        let index = self.outputs.iter().position(|p| p.image == *image)?;
+        match self.outputs[index].ready.as_ref().unwrap().load(Ordering::Acquire) {
+            1 => {
+                let page = self.outputs.remove(index);
+                self.retained_bytes -= page.buffer.size();
+                Some(page)
+            }
+            2 => {
+                self.retained_bytes -= self.outputs.remove(index).buffer.size();
+                None
+            }
+            _ => {
+                *image = None;
+                self.take(InstanceArena::PAGE_SIZE)
+            }
+        }
+    }
+
     fn submitted(&mut self) {
         for page in self.pending.drain(..) {
             let ready = page.ready.as_ref().unwrap();
@@ -146,7 +174,15 @@ impl InstancePool {
             page.buffer.map_async(wgt::MapMode::Write, 0, None, Some(Box::new(move |result| {
                 complete.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
             })));
-            self.reusable.push(page);
+            if page.image.is_some() {
+                // Keep a bounded set across swapchain changes. Handles are only reuse hints.
+                if self.outputs.len() == 4 {
+                    self.retained_bytes -= self.outputs.remove(0).buffer.size();
+                }
+                self.outputs.push(page);
+            } else {
+                self.reusable.push(page);
+            }
         }
     }
 }
@@ -154,6 +190,7 @@ impl InstancePool {
 #[derive(Default)]
 // A page is writable again only after core completes its post-submission mapping.
 struct InstanceArena {
+    image: Option<ash::vk::Image>,
     pages: Vec<InstancePage>,
     used: u64,
     next_size: u64,
@@ -163,6 +200,23 @@ struct InstanceArena {
 
 impl InstanceArena {
     const PAGE_SIZE: u64 = 16 * 1024;
+
+    fn for_draw<'a>(
+        &'a mut self,
+        output: &'a mut Self,
+        pass: &Pass,
+        has_surface: bool,
+    ) -> &'a mut Self {
+        if !has_surface || !matches!(pass.descriptor.target, DrawTarget::Default { .. }) {
+            return self;
+        }
+        if output.pages.is_empty() {
+            // Borrow the acquired VkImage solely for identity. Never access it through this handle.
+            output.image = unsafe { pass.color.raw.clone().as_hal::<super::hal::api::Vulkan>() }
+                .map(|texture| unsafe { texture.raw_handle() });
+        }
+        output
+    }
 
     fn append(&mut self, owner: &Device, pool: &mut InstancePool, data: &[u8]) -> Result<InstanceSlice> {
         let mut slice = self.reserve(owner, pool, data.len() as u64, false)?;
@@ -213,14 +267,17 @@ impl InstanceArena {
             } else {
                 wgt::BufferUsages::VERTEX
             };
-            let reused = if usage.contains(wgt::BufferUsages::MAP_WRITE) {
+            let mut image = self.image.take().filter(|_| primary && capacity == Self::PAGE_SIZE);
+            let reused = if image.is_some() {
+                pool.take_output(&mut image)
+            } else if usage.contains(wgt::BufferUsages::MAP_WRITE) {
                 pool.take(capacity)
             } else {
                 None
             };
             let buffer = match reused {
-                Some(buffer) => buffer,
-                None => InstancePage { buffer: owner.create_buffer(&core::resource::BufferDescriptor {
+                Some(page) => page,
+                None => InstancePage { image, buffer: owner.create_buffer(&core::resource::BufferDescriptor {
                     label: Some(if upload { "WR upload page" } else { "WR instance page" }.into()),
                     size: capacity,
                     usage,
@@ -246,7 +303,7 @@ impl InstanceArena {
             page.buffer.unmap();
             if page.buffer.usage().contains(wgt::BufferUsages::MAP_WRITE)
                 && page.buffer.size() <= pool.max_bytes - pool.retained_bytes
-                && pool.pending.len() + pool.reusable.len() < InstancePool::MAX_PAGES {
+                && pool.pending.len() + pool.reusable.len() + pool.outputs.len() < InstancePool::MAX_PAGES {
                 pool.retained_bytes += page.buffer.size();
                 pool.pending.push(page);
             }
@@ -399,6 +456,7 @@ pub(in crate::device) struct RenderDevice {
     uploads: UploadBuffers,
     instance_pool: InstancePool,
     instances: InstanceArena,
+    output_instances: InstanceArena,
     texture_uploads: TextureUploads,
     encoder: Option<Arc<core::command::CommandEncoder>>,
     ordered_commands: Vec<Arc<core::command::CommandBuffer>>,
@@ -488,6 +546,7 @@ impl RenderDevice {
             uploads: UploadBuffers::default(),
             instance_pool: InstancePool::default(),
             instances: InstanceArena::default(),
+            output_instances: InstanceArena::default(),
             texture_uploads: TextureUploads::default(),
             encoder: None,
             ordered_commands: Vec::new(),
@@ -558,6 +617,7 @@ impl RenderDevice {
                 self.pass = None;
                 self.instance_pool = InstancePool::default();
                 self.instances = InstanceArena::default();
+                self.output_instances = InstanceArena::default();
                 self.texture_uploads = TextureUploads::default();
                 self.bindings = BindingCache::default();
                 self.projections = ProjectionCache::default();
@@ -633,6 +693,7 @@ impl RenderDevice {
             None
         };
         self.instances.seal(&mut self.instance_pool);
+        self.output_instances.seal(&mut self.instance_pool);
         self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
         // These private commands use only unmapped, completed-before-reuse WR upload pages.
         Some(unsafe { encoder.finish_with_flushed_host_writes(&wgt::CommandBufferDescriptor::default(), surface) })
@@ -1256,6 +1317,7 @@ impl RenderDevice {
                 .ok_or("Vulkan draw exceeds instance data")?;
             let instance_buffer = self
                 .instances
+                .for_draw(&mut self.output_instances, pass, self.surface.is_some())
                 .append(&self.owner, &mut self.instance_pool, bytes)?;
             (DrawGeometry::Quad, Some(instance_buffer), 0)
         } else {

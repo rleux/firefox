@@ -829,10 +829,12 @@ impl wr::GpuBackend for RenderDevice {
         }
         self.pass = None;
         self.instances.seal(&mut self.instance_pool);
+        self.output_instances.seal(&mut self.instance_pool);
         self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
         self.texture_uploads = TextureUploads::default();
         self.instance_pool = InstancePool::default();
         self.instances = InstanceArena::default();
+        self.output_instances = InstanceArena::default();
         self.bindings = BindingCache::default();
         self.projections = ProjectionCache::default();
         self.pending_mipmaps.clear();
