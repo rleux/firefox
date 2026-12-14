@@ -79,6 +79,26 @@ pub struct FrameBuilderConfig {
     pub enable_yuv_overlay_stability: bool,
 }
 
+// Both tables must fit alongside the header of a normal 128 KiB frame chunk.
+const INITIAL_FLOAT_BLOCKS: usize = 4 * 1024;
+const INITIAL_INT_BLOCKS: usize = 2 * 1024;
+
+#[test]
+fn gpu_tables_share_the_initial_frame_chunk() {
+    let id = crate::internal_types::FrameId::first();
+    let memory = FrameMemory::new(Arc::new(ChunkPool::new()), id);
+    let mut floats = GpuBufferBuilderF::new(&memory, INITIAL_FLOAT_BLOCKS, id);
+    let _ints = GpuBufferBuilderI::new(&memory, INITIAL_INT_BLOCKS, id);
+    assert_eq!(memory.get_stats().chunks, 1);
+    for _ in 0..5 {
+        floats.push_blocks(&[Default::default(); 1024]);
+    }
+    let stats = memory.get_stats();
+    eprintln!("Large table: {} reserved, {} copied", stats.reserved_bytes, stats.reallocated_bytes);
+    let buffer = floats.finalize(&RenderTaskGraph::new_for_testing());
+    assert_eq!(buffer.used_blocks, 5 * 1024);
+}
+
 pub struct FrameScratchBuffer {
     dirty_region_stack: Vec<DirtyRegion>,
     surface_stack: Vec<(PictureIndex, SurfaceIndex)>,
@@ -780,8 +800,8 @@ impl FrameBuilder {
         let mut frame_memory = FrameMemory::new(chunk_pool, stamp.frame_id());
         // TODO(gw): Recycle backing vec buffers for gpu buffer builder between frames
         let mut gpu_buffer_builder = GpuBufferBuilder {
-            f32: GpuBufferBuilderF::new(&frame_memory, 8 * 1024, stamp.frame_id()),
-            i32: GpuBufferBuilderI::new(&frame_memory, 2 * 1024, stamp.frame_id()),
+            f32: GpuBufferBuilderF::new(&frame_memory, INITIAL_FLOAT_BLOCKS, stamp.frame_id()),
+            i32: GpuBufferBuilderI::new(&frame_memory, INITIAL_INT_BLOCKS, stamp.frame_id()),
             edges: PathEdgeBufferBuilder::new(&frame_memory, 0),
         };
 
