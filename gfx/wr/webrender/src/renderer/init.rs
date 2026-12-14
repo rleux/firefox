@@ -793,7 +793,7 @@ pub fn create_webrender_instance(
         gpu_buffer_texture_edges_too_large: 0,
         gpu_buffer_last_data_edges: Vec::new(),
         vertex_data: vertex::VertexDataRing::new(vulkan),
-        vulkan_table_uploads: vulkan,
+        is_vulkan: vulkan,
         pipeline_info: PipelineInfo::default(),
         dither_matrix_texture,
         external_image_handler: None,

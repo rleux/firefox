@@ -771,7 +771,7 @@ pub struct Renderer {
     gpu_buffer_texture_edges_too_large: i32,
     gpu_buffer_last_data_edges: Vec<GpuBufferBlockEdge>,
     vertex_data: vertex::VertexDataRing,
-    vulkan_table_uploads: bool,
+    is_vulkan: bool,
 
     pipeline_info: PipelineInfo,
 
@@ -3941,7 +3941,7 @@ impl Renderer {
         // RGB and YUV composition read source tiles and instance attributes,
         // including resolved UVs. Only offscreen targets need the frame tables.
         // Keep the last uploaded snapshots and ring slots until a consumer runs.
-        let composite_only = self.vulkan_table_uploads
+        let composite_only = self.is_vulkan
             && !frame.must_be_drawn()
             && device_size.is_some()
             && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
@@ -3957,7 +3957,7 @@ impl Renderer {
                 &mut self.gpu_buffer_texture_f,
                 &mut self.gpu_buffer_last_data_f,
                 &mut self.texture_upload_buffer_pool,
-                self.vulkan_table_uploads,
+                self.is_vulkan,
             );
             Self::update_gpu_buffer_texture(
                 &mut self.device,
@@ -3965,7 +3965,7 @@ impl Renderer {
                 &mut self.gpu_buffer_texture_i,
                 &mut self.gpu_buffer_last_data_i,
                 &mut self.texture_upload_buffer_pool,
-                self.vulkan_table_uploads,
+                self.is_vulkan,
             );
             Self::update_gpu_buffer_texture(
                 &mut self.device,
@@ -3973,7 +3973,7 @@ impl Renderer {
                 &mut self.gpu_buffer_texture_edges,
                 &mut self.gpu_buffer_last_data_edges,
                 &mut self.texture_upload_buffer_pool,
-                self.vulkan_table_uploads,
+                self.is_vulkan,
             );
         }
 
@@ -4087,10 +4087,15 @@ impl Renderer {
                                 .resolve(texture)
                                 .expect("bug");
 
-                            DrawTarget::from_texture(
-                                texture,
-                                true,
-                            )
+                            let PictureCacheTargetKind::Draw { ref alpha_batch_container } = picture_target.kind;
+                            // Only opaque batches, scissored depth clears, or a split pass
+                            // can require scratch depth on these owned Vulkan tiles.
+                            let with_depth = !self.is_vulkan
+                                || !alpha_batch_container.opaque_batches.is_empty()
+                                || picture_target.dirty_rect != picture_target.valid_rect
+                                || self.device.get_capabilities().prefers_clear_scissor
+                                || alpha_batch_container.alpha_batches.iter().any(|b| b.readback.is_some());
+                            DrawTarget::from_texture(texture, with_depth)
                         }
                         ResolvedSurfaceTexture::Native { id, size } => {
                             let surface_info = match self.current_compositor_kind {
