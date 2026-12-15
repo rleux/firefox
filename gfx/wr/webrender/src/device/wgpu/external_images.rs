@@ -253,7 +253,8 @@ pub struct ExternalTextureRegistry {
     retired_shared_views: RefCell<Vec<std::sync::Weak<core::resource::TextureView>>>,
     batch: Cell<u64>,
     operations: RefCell<Vec<Operation>>,
-    ownership: RefCell<Option<Arc<core::command::CommandEncoder>>>,
+    ordered: Cell<usize>,
+    inline: RefCell<smallvec::SmallVec<[(usize, std::ops::Range<usize>); 2]>>,
     waits: RefCell<Vec<(Rc<SharedTimeline>, u64)>>,
     binary_waits: RefCell<Vec<Arc<SyncFileWait>>>,
     signals: RefCell<Vec<(Rc<SharedTimeline>, u64)>>,
@@ -380,7 +381,8 @@ impl ExternalTextureRegistry {
             retired_shared_views: RefCell::new(Vec::new()),
             batch: Cell::new(1),
             operations: RefCell::new(Vec::new()),
-            ownership: RefCell::new(None),
+            ordered: Cell::new(0),
+            inline: RefCell::new(smallvec::SmallVec::new()),
             waits: RefCell::new(Vec::new()),
             binary_waits: RefCell::new(Vec::new()),
             signals: RefCell::new(Vec::new()),
@@ -731,7 +733,6 @@ impl ExternalTextureRegistry {
         match action {
             Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
                 let initial = action == Prepare::RecordFirstAcquire;
-                self.barrier(image, true)?;
                 self.waits.borrow_mut().push((ready.clone(), value));
                 MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
                 self.operations.borrow_mut().push(Operation {
@@ -788,7 +789,6 @@ impl ExternalTextureRegistry {
             Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
                 let result = (|| {
                     let wait = unsafe { SyncFileWait::import_ready(&self.owner, ready) }?;
-                    self.barrier(image, true)?;
                     self.binary_waits.borrow_mut().push(wait);
                     MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
                     self.operations.borrow_mut().push(Operation {
@@ -837,7 +837,6 @@ impl ExternalTextureRegistry {
             value,
             core_done: OnceCell::new(),
         }));
-        self.barrier(image, false)?;
         self.signals
             .borrow_mut()
             .push((image.released.clone(), value));
@@ -851,15 +850,13 @@ impl ExternalTextureRegistry {
         *image.receipt.borrow_mut() = Some(receipt.clone());
         Ok(receipt)
     }
-    fn barrier(&self, image: &Rc<NativeImage>, acquire: bool) -> Result<(), String> {
-        // Consecutive transfers share one encoder until WR orders them against a draw or copy.
-        let mut ownership = self.ownership.borrow_mut();
-        if ownership.is_none() {
-            *ownership = Some(self.owner.create_command_encoder("WR native ownership")
-                .map_err(|e| e.to_string())?);
-        }
-        let encoder = ownership.as_ref().unwrap();
-        let hal = self.owner.raw_device();
+    fn barrier(
+        hal: &hal::vulkan::Device,
+        command: vk::CommandBuffer,
+        operation: &Operation,
+    ) {
+        let image = &operation.image;
+        let acquire = operation.release.is_none();
         let raw = hal.raw_device();
         let family = hal.queue_family_index();
         let source = image.allocation.image;
@@ -885,33 +882,98 @@ impl ExternalTextureRegistry {
             ]
         };
         unsafe {
+            for (old, new, src, dst, src_access, dst_access) in barriers {
+                raw.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .image(source)
+                        .subresource_range(range)
+                        .old_layout(old)
+                        .new_layout(new)
+                        .src_queue_family_index(src)
+                        .dst_queue_family_index(dst)
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)],
+                );
+            }
+        }
+    }
+
+    pub(super) fn unordered(&self) -> bool {
+        self.ordered.get() < self.operations.borrow().len()
+    }
+
+    pub(super) fn can_inline(&self) -> bool {
+        self.frame_active.get()
+            && self.operations.borrow()[self.ordered.get()..].iter().all(|op| {
+                op.image.family == vk::QUEUE_FAMILY_FOREIGN_EXT
+                    && op.image.descriptor().usage == wgt::TextureUses::RESOURCE
+            })
+    }
+
+    pub(super) fn order_at(&self, index: usize) {
+        let end = self.operations.borrow().len();
+        let start = self.ordered.replace(end);
+        self.inline.borrow_mut().push((index, start..end));
+    }
+
+    pub(super) fn finish_inline(
+        &self,
+        encoder: &Arc<core::command::CommandEncoder>,
+        surface: Option<&Arc<core::resource::Texture>>,
+    ) -> Option<Arc<core::command::CommandBuffer>> {
+        if self.inline.borrow().is_empty() {
+            return None;
+        }
+        let markers = self.inline.take();
+        let mut groups = markers.iter().peekable();
+        let first = markers[0].0;
+        let device = self.owner.raw_device();
+        let operations = self.operations.borrow();
+        let mut write = |raw: &mut dyn hal::DynCommandEncoder| {
+            let hal = raw.as_any_mut().downcast_mut::<hal::vulkan::CommandEncoder>().unwrap();
+            let command = unsafe { hal.raw_handle() };
+            let index = groups.peek().unwrap().0;
+            while groups.peek().is_some_and(|group| group.0 == index) {
+                let (_, range) = groups.next().unwrap();
+                for op in &operations[range.clone()] {
+                    Self::barrier(&device, command, op);
+                }
+            }
+            groups.peek().map_or(usize::MAX, |group| group.0)
+        };
+        // The registry holds these initialized foreign images and their waits
+        // through retirement. Core only sees them in the sampled layout.
+        Some(unsafe {
+            encoder.finish_with_flushed_host_writes(
+                &Default::default(), surface, Some((first, &mut write)),
+            )
+        })
+    }
+
+    pub(super) fn take_commands(&self) -> Result<Option<Arc<core::command::CommandBuffer>>, String> {
+        if !self.unordered() {
+            return Ok(None);
+        }
+        let encoder = self.owner.create_command_encoder("WR native ownership")
+            .map_err(|e| e.to_string())?;
+        let device = self.owner.raw_device();
+        let ops = self.operations.borrow();
+        unsafe {
             encoder.as_hal_mut::<hal::api::Vulkan, _, _>(|hal| {
                 let command = hal.expect("Vulkan native encoder").raw_handle();
-                for (old, new, src, dst, src_access, dst_access) in barriers {
-                    raw.cmd_pipeline_barrier(
-                        command,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[vk::ImageMemoryBarrier::default()
-                            .image(source)
-                            .subresource_range(range)
-                            .old_layout(old)
-                            .new_layout(new)
-                            .src_queue_family_index(src)
-                            .dst_queue_family_index(dst)
-                            .src_access_mask(src_access)
-                            .dst_access_mask(dst_access)],
-                    );
+                for op in &ops[self.ordered.get()..] {
+                    Self::barrier(&device, command, op);
                 }
             });
         }
-        Ok(())
-    }
-    pub(super) fn take_commands(&self) -> Option<Arc<core::command::CommandBuffer>> {
-        self.ownership.take().map(|encoder| encoder.finish(&Default::default()))
+        self.ordered.set(ops.len());
+        Ok(Some(encoder.finish(&Default::default())))
     }
     pub(super) fn submit(
         &self,
@@ -946,6 +1008,9 @@ impl ExternalTextureRegistry {
             self.abort();
             return Err(error);
         }
+        debug_assert!(self.inline.borrow().is_empty());
+        debug_assert!(!self.unordered());
+        self.ordered.set(0);
         let operations = std::mem::take(&mut *self.operations.borrow_mut());
         let waits = std::mem::take(&mut *self.waits.borrow_mut());
         let binary_waits = std::mem::take(&mut *self.binary_waits.borrow_mut());
@@ -1166,7 +1231,7 @@ impl ExternalTextureRegistry {
                 state: wgt::TextureUses::RESOURCE,
             }),
         );
-        let ownership = self.take_commands();
+        let ownership = self.take_commands()?;
         let copy = encoder.finish(&Default::default());
         let index = match ownership {
             Some(barriers) => self.submit(&[barriers, copy])?,
@@ -1180,7 +1245,7 @@ impl ExternalTextureRegistry {
     }
     pub fn flush_idle(&self) -> Result<(), String> {
         if !self.frame_active.get() && !self.operations.borrow().is_empty() {
-            let commands = self.take_commands();
+            let commands = self.take_commands()?;
             self.submit(commands.as_slice())?;
         }
         Ok(())
@@ -1194,7 +1259,8 @@ impl ExternalTextureRegistry {
             operation.image.access.borrow_mut().abandon();
         }
         self.operations.borrow_mut().clear();
-        self.ownership.take();
+        self.ordered.set(0);
+        self.inline.borrow_mut().clear();
         self.waits.borrow_mut().clear();
         self.binary_waits.borrow_mut().clear();
         self.signals.borrow_mut().clear();

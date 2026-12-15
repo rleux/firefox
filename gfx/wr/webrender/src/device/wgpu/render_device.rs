@@ -704,17 +704,29 @@ impl RenderDevice {
         self.texture_uploads.arena.seal(&mut self.texture_uploads.pool);
         // These private commands use only unmapped, completed-before-reuse WR upload pages.
         // Bundles retain only WR-owned buffers and bindings, never transient imports.
-        Some(unsafe { encoder.finish_with_flushed_host_writes(&wgt::CommandBufferDescriptor::default(), surface) })
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &self.external_images {
+            if let Some(commands) = native.finish_inline(&encoder, surface) {
+                return Some(commands);
+            }
+        }
+        Some(unsafe { encoder.finish_with_flushed_host_writes(&Default::default(), surface, None) })
     }
 
     fn collect_native_commands(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some(barriers) = self.external_images.as_ref().and_then(|native| native.take_commands()) {
+        if self.external_images.as_ref().is_some_and(|native| native.unordered()) {
             self.flush_pass(StoreOp::Store)?;
-            if let Some(commands) = self.finish_encoder() {
-                self.ordered_commands.push(commands);
+            let native = self.external_images.as_ref().unwrap();
+            if native.can_inline() {
+                let encoder = Self::commands(&self.owner, &mut self.encoder)?;
+                native.order_at(encoder.wr_command_position());
+            } else if let Some(barriers) = native.take_commands()? {
+                if let Some(commands) = self.finish_encoder() {
+                    self.ordered_commands.push(commands);
+                }
+                self.ordered_commands.push(barriers);
             }
-            self.ordered_commands.push(barriers);
         }
         Ok(())
     }
