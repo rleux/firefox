@@ -18,18 +18,20 @@ class VulkanImageRetirement final {
   void Add(VulkanImageRelease&&, Callback&&);
   void Defer(std::function<void()>&&);
   void Schedule();
+  void RetrySoon();
   void Poll();
   void BeginShutdown();
   void FinishShutdown();
 
  private:
+  void Arm(uint32_t aDelayMs);
   struct Entry {
     VulkanImageRelease mRelease;
     Callback mNotify;
   };
   std::deque<Entry> mPending;
   std::deque<std::function<void()>> mCallbacks;
-  base::RepeatingTimer<VulkanImageRetirement> mTimer;
+  base::OneShotTimer<VulkanImageRetirement> mTimer;
   bool mShuttingDown = false;
   uint32_t mSharedPolls = 0;
   uint32_t mPollDelayMs = 2;

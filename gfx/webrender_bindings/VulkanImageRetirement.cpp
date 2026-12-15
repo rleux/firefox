@@ -13,20 +13,28 @@ void VulkanImageRetirement::Add(VulkanImageRelease&& aRelease,
   mShuttingDown |= RenderThread::Get()->HasShutdown();
   mPending.push_back({std::move(aRelease), std::move(aNotify)});
   mSharedPolls = 0;
-  if (mPollDelayMs != 2) {
-    mTimer.Stop();
-  }
-  Schedule();
+  // Give submitted work time to finish. A pending acquire requests an earlier retry.
+  Arm(12);
 }
 void VulkanImageRetirement::Defer(std::function<void()>&& aCallback) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   mShuttingDown |= RenderThread::Get()->HasShutdown();
   mCallbacks.push_back(std::move(aCallback));
+  RetrySoon();
+}
+void VulkanImageRetirement::RetrySoon() {
   mSharedPolls = 0;
-  if (mPollDelayMs != 2) {
-    mTimer.Stop();
+  Arm(2);
+}
+void VulkanImageRetirement::Arm(uint32_t aDelayMs) {
+  if (mShuttingDown || (mTimer.IsRunning() && mPollDelayMs <= aDelayMs) ||
+      RenderThread::Get()->HasShutdown()) {
+    return;
   }
-  Schedule();
+  mTimer.Stop();
+  mPollDelayMs = aDelayMs;
+  mTimer.Start(base::TimeDelta::FromMilliseconds(aDelayMs), this,
+               &VulkanImageRetirement::Poll);
 }
 void VulkanImageRetirement::Schedule() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
@@ -35,16 +43,10 @@ void VulkanImageRetirement::Schedule() {
   if (retiring || workId != mWorkId) {
     mWorkId = workId;
     mSharedPolls = 0;
-    if (mPollDelayMs != 2) {
-      mTimer.Stop();
-    }
+  } else if (mTimer.IsRunning()) {
+    return;
   }
-  if (!mShuttingDown && !mTimer.IsRunning() &&
-      !RenderThread::Get()->HasShutdown()) {
-    mPollDelayMs = 2;
-    mTimer.Start(base::TimeDelta::FromMilliseconds(mPollDelayMs), this,
-                 &VulkanImageRetirement::Poll);
-  }
+  Arm(mPending.empty() || !mCallbacks.empty() ? 2 : 12);
 }
 void VulkanImageRetirement::Poll() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
@@ -85,13 +87,7 @@ void VulkanImageRetirement::Poll() {
     ++mSharedPolls;
   }
   mWorkId = workId;
-  const uint32_t delay = mSharedPolls < 16 ? 2 : mSharedPolls < 30 ? 16 : 100;
-  if (!mShuttingDown && delay != mPollDelayMs) {
-    mTimer.Stop();
-    mPollDelayMs = delay;
-    mTimer.Start(base::TimeDelta::FromMilliseconds(delay), this,
-                 &VulkanImageRetirement::Poll);
-  }
+  Arm(mSharedPolls < 16 ? 2 : mSharedPolls < 30 ? 16 : 100);
 }
 void VulkanImageRetirement::BeginShutdown() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());

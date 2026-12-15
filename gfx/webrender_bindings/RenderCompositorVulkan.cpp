@@ -272,6 +272,9 @@ bool RenderCompositorVulkan::ReadbackNativeImage(RenderTextureHost* aHost,
 WrExternalImage RenderCompositorVulkan::LockExternalImage(
     RenderTextureHost* aHost, uint8_t aChannel) {
   auto image = aHost->LockVulkan(aChannel, mExternalImages.get());
+  if (image.image_type == WrExternalImageType::Pending) {
+    RenderThread::Get()->NativeImages().RetrySoon();
+  }
   if (!mReadingNativeSnapshot &&
       image.image_type == WrExternalImageType::NativeTexture &&
       aHost->VulkanPublicationId()) {
