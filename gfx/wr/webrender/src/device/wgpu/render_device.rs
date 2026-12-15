@@ -980,7 +980,13 @@ impl RenderDevice {
     fn flush_pass(&mut self, depth_store: StoreOp) -> Result<()> {
         self.flush_mipmaps()?;
         let Some(pass) = &self.pass else { return Ok(()); };
-        if pass.started && pass.native.is_none() && depth_store == StoreOp::Store {
+        // Partial depth clears use LOAD. Discarding between them makes core
+        // initialize the entire attachment before the next partial clear.
+        let discard_depth = depth_store == StoreOp::Discard
+            && pass.depth.is_some()
+            && !matches!((pass.descriptor.depth_load, pass.descriptor.render_area),
+                (LoadOp::Clear(_), Some(area)) if area != pass.bounds);
+        if pass.started && pass.native.is_none() && !discard_depth {
             return Ok(());
         }
         self.ensure_render_pass()?;
@@ -989,11 +995,9 @@ impl RenderDevice {
         }
         let pass = self.pass.as_mut().unwrap();
         let mut native = pass.native.take().unwrap();
-        native.set_depth_store_op(if depth_store == StoreOp::Discard {
-            wgt::StoreOp::Discard
-        } else {
-            wgt::StoreOp::Store
-        });
+        if discard_depth {
+            native.set_depth_store_op(wgt::StoreOp::Discard);
+        }
         native.end();
         pass.state = InlineDrawState::default();
         #[cfg(test)]
