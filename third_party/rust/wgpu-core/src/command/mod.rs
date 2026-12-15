@@ -518,6 +518,10 @@ impl<'a> ops::DerefMut for RecordingGuard<'a> {
     }
 }
 
+/// Borrowed only while finishing a private WR encoder. The writer returns the
+/// next command boundary or usize::MAX when there are no further transfers.
+pub type WrOwnership<'a> = (usize, &'a mut dyn FnMut(&mut dyn hal::DynCommandEncoder) -> usize);
+
 pub struct CommandEncoder {
     pub(crate) device: Arc<Device>,
 
@@ -1114,6 +1118,7 @@ impl CommandEncoder {
         device: &Arc<Device>,
         cmd_buf_data: &mut CommandBufferMutable,
         surface: Option<&Arc<Texture>>,
+        mut ownership: Option<WrOwnership<'_>>,
     ) -> Result<(), CommandEncoderError> {
         device.check_is_valid()?;
         let snatch_guard = device.snatchable_lock.read();
@@ -1150,7 +1155,15 @@ impl CommandEncoder {
         // Preserve the order of the WR upload prefix. Any other command or
         // locally required barrier ends it, including an inline initialization.
         let allow_prefix = surface.is_some() && commands.len() >= 4;
+        let command_count = commands.len();
+        let mut next = ownership.as_ref().map_or(usize::MAX, |(at, _)| *at);
+        let prefix_limit = next.min(4);
         for (index, command) in commands.into_iter().enumerate() {
+            if index == next {
+                let (_, write) = ownership.as_mut().unwrap();
+                next = write(cmd_buf_data.encoder.open_if_closed()?);
+                debug_assert!(next > index);
+            }
             if matches!(
                 command,
                 ArcCommand::RunRenderPass { .. }
@@ -1301,7 +1314,7 @@ impl CommandEncoder {
                         )?;
                     }
                     ArcCommand::CopyBufferToTexture { src, dst, size } => {
-                        let defer = allow_prefix && index < 4
+                        let defer = allow_prefix && index < prefix_limit
                             && index == cmd_buf_data.leading_uploads.len();
                         if let Some(region) = transfer::copy_buffer_to_texture(
                             &mut state, &src, &dst, &size, defer,
@@ -1372,6 +1385,11 @@ impl CommandEncoder {
             ))?;
         }
 
+        if next == command_count {
+            let (_, write) = ownership.as_mut().unwrap();
+            next = write(cmd_buf_data.encoder.open_if_closed()?);
+        }
+        assert_eq!(next, usize::MAX);
         if let Some(texture) = surface.filter(|_| cmd_buf_data.encoder.is_open) {
             if let Ok(inner @ TextureInner::Surface { .. }) = texture.try_inner(&snatch_guard) {
                 // Update the end state used by device tracking, preserving the
@@ -1405,6 +1423,7 @@ impl CommandEncoder {
         desc: &wgt::CommandBufferDescriptor<Label>,
         flushed_host_writes: bool,
         surface: Option<&Arc<Texture>>,
+        ownership: Option<WrOwnership<'_>>,
     ) -> (Arc<CommandBuffer>, Option<CommandEncoderError>) {
         profiling::scope!("CommandEncoder::finish");
 
@@ -1413,7 +1432,7 @@ impl CommandEncoder {
         let res = match status {
             CommandEncoderStatus::Finished(mut cmd_buf_data) => {
                 cmd_buf_data.flushed_host_writes = flushed_host_writes;
-                match Self::encode_commands(&self.device, &mut cmd_buf_data, surface) {
+                match Self::encode_commands(&self.device, &mut cmd_buf_data, surface, ownership) {
                     Ok(()) => Ok(cmd_buf_data),
                     Err(error) => Err(EncoderErrorState {
                         error,
@@ -1471,7 +1490,15 @@ impl CommandEncoder {
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
     ) -> Arc<CommandBuffer> {
-        self.finish_with_host_write_sync(desc, false, None)
+        self.finish_with_host_write_sync(desc, false, None, None)
+    }
+
+    /// Position between passes at which a private ownership transfer belongs.
+    pub fn wr_command_position(&self) -> usize {
+        match &*self.data.lock() {
+            CommandEncoderStatus::Recording(data) => data.commands.len(),
+            _ => 0, // A failed recording reports its error at finish.
+        }
     }
 
     /// Finish Vulkan commands whose host-written upload buffers use submission visibility.
@@ -1486,12 +1513,17 @@ impl CommandEncoder {
     /// including unused bindings tracked in the bundle's usage scope.
     /// If supplied, the acquired surface is presented immediately after this
     /// command buffer, the only one in the submission.
+    /// The optional writer may only transfer ownership of WR-retained,
+    /// initialized, sample-only foreign images. It must preserve core's
+    /// RESOURCE layout at every tracked use, run in command order, and
+    /// neither reenter core nor touch the encoder's dynamic state.
     pub unsafe fn finish_with_flushed_host_writes(
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
         surface: Option<&Arc<Texture>>,
+        ownership: Option<WrOwnership<'_>>,
     ) -> Arc<CommandBuffer> {
-        self.finish_with_host_write_sync(desc, true, surface)
+        self.finish_with_host_write_sync(desc, true, surface, ownership)
     }
 
     fn finish_with_host_write_sync(
@@ -1499,8 +1531,9 @@ impl CommandEncoder {
         desc: &wgt::CommandBufferDescriptor<Label>,
         flushed_host_writes: bool,
         surface: Option<&Arc<Texture>>,
+        ownership: Option<WrOwnership<'_>>,
     ) -> Arc<CommandBuffer> {
-        let (cmd_buf, error) = self.finish_inner(desc, flushed_host_writes, surface);
+        let (cmd_buf, error) = self.finish_inner(desc, flushed_host_writes, surface, ownership);
         if let Some(error) = error {
             self.device
                 .handle_error(error, Some(self.label()), "CommandEncoder::finish");
