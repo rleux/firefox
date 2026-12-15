@@ -709,16 +709,12 @@ impl RenderDevice {
 
     fn collect_native_commands(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        let commands = self.external_images.as_ref().map(|native| native.take_commands());
-        #[cfg(target_os = "linux")]
-        if let Some(commands) = commands {
-            if !commands.is_empty() {
-                self.flush_pass(StoreOp::Store)?;
-                if let Some(commands) = self.finish_encoder() {
-                    self.ordered_commands.push(commands);
-                }
-                self.ordered_commands.extend(commands);
+        if let Some(barriers) = self.external_images.as_ref().and_then(|native| native.take_commands()) {
+            self.flush_pass(StoreOp::Store)?;
+            if let Some(commands) = self.finish_encoder() {
+                self.ordered_commands.push(commands);
             }
+            self.ordered_commands.push(barriers);
         }
         Ok(())
     }

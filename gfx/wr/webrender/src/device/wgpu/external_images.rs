@@ -250,7 +250,7 @@ pub struct ExternalTextureRegistry {
     retired_shared_views: RefCell<Vec<std::sync::Weak<core::resource::TextureView>>>,
     batch: Cell<u64>,
     operations: RefCell<Vec<Operation>>,
-    commands: RefCell<Vec<Arc<core::command::CommandBuffer>>>,
+    ownership: RefCell<Option<Arc<core::command::CommandEncoder>>>,
     waits: RefCell<Vec<(Rc<SharedTimeline>, u64)>>,
     binary_waits: RefCell<Vec<Arc<SyncFileWait>>>,
     signals: RefCell<Vec<(Rc<SharedTimeline>, u64)>>,
@@ -377,7 +377,7 @@ impl ExternalTextureRegistry {
             retired_shared_views: RefCell::new(Vec::new()),
             batch: Cell::new(1),
             operations: RefCell::new(Vec::new()),
-            commands: RefCell::new(Vec::new()),
+            ownership: RefCell::new(None),
             waits: RefCell::new(Vec::new()),
             binary_waits: RefCell::new(Vec::new()),
             signals: RefCell::new(Vec::new()),
@@ -728,8 +728,7 @@ impl ExternalTextureRegistry {
         match action {
             Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
                 let initial = action == Prepare::RecordFirstAcquire;
-                let commands = self.barrier(image, true)?;
-                self.commands.borrow_mut().push(commands);
+                self.barrier(image, true)?;
                 self.waits.borrow_mut().push((ready.clone(), value));
                 MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
                 self.operations.borrow_mut().push(Operation {
@@ -784,8 +783,7 @@ impl ExternalTextureRegistry {
             Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
                 let result = (|| {
                     let wait = unsafe { SyncFileWait::import(&self.owner, ready) }?;
-                    let commands = self.barrier(image, true)?;
-                    self.commands.borrow_mut().push(commands);
+                    self.barrier(image, true)?;
                     self.binary_waits.borrow_mut().push(wait);
                     MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
                     self.operations.borrow_mut().push(Operation {
@@ -834,8 +832,7 @@ impl ExternalTextureRegistry {
             value,
             core_done: OnceCell::new(),
         }));
-        let commands = self.barrier(image, false)?;
-        self.commands.borrow_mut().push(commands);
+        self.barrier(image, false)?;
         self.signals
             .borrow_mut()
             .push((image.released.clone(), value));
@@ -849,15 +846,14 @@ impl ExternalTextureRegistry {
         *image.receipt.borrow_mut() = Some(receipt.clone());
         Ok(receipt)
     }
-    fn barrier(
-        &self,
-        image: &Rc<NativeImage>,
-        acquire: bool,
-    ) -> Result<Arc<core::command::CommandBuffer>, String> {
-        let encoder = self
-            .owner
-            .create_command_encoder("WR native ownership")
-            .map_err(|e| e.to_string())?;
+    fn barrier(&self, image: &Rc<NativeImage>, acquire: bool) -> Result<(), String> {
+        // Consecutive transfers share one encoder until WR orders them against a draw or copy.
+        let mut ownership = self.ownership.borrow_mut();
+        if ownership.is_none() {
+            *ownership = Some(self.owner.create_command_encoder("WR native ownership")
+                .map_err(|e| e.to_string())?);
+        }
+        let encoder = ownership.as_ref().unwrap();
         let hal = self.owner.raw_device();
         let raw = hal.raw_device();
         let family = hal.queue_family_index();
@@ -907,10 +903,10 @@ impl ExternalTextureRegistry {
                 }
             });
         }
-        Ok(encoder.finish(&wgt::CommandBufferDescriptor::default()))
+        Ok(())
     }
-    pub(super) fn take_commands(&self) -> Vec<Arc<core::command::CommandBuffer>> {
-        std::mem::take(&mut *self.commands.borrow_mut())
+    pub(super) fn take_commands(&self) -> Option<Arc<core::command::CommandBuffer>> {
+        self.ownership.take().map(|encoder| encoder.finish(&Default::default()))
     }
     pub(super) fn submit(
         &self,
@@ -1162,9 +1158,12 @@ impl ExternalTextureRegistry {
                 state: wgt::TextureUses::RESOURCE,
             }),
         );
-        let mut commands = self.take_commands();
-        commands.push(encoder.finish(&wgt::CommandBufferDescriptor::default()));
-        let index = self.submit(&commands)?;
+        let ownership = self.take_commands();
+        let copy = encoder.finish(&Default::default());
+        let index = match ownership {
+            Some(barriers) => self.submit(&[barriers, copy])?,
+            None => self.submit(&[copy])?,
+        };
         readback
             .map(&self.owner, index)
             .map_err(|e| e.to_string())?
@@ -1174,7 +1173,7 @@ impl ExternalTextureRegistry {
     pub fn flush_idle(&self) -> Result<(), String> {
         if !self.frame_active.get() && !self.operations.borrow().is_empty() {
             let commands = self.take_commands();
-            self.submit(&commands)?;
+            self.submit(commands.as_slice())?;
         }
         Ok(())
     }
@@ -1187,7 +1186,7 @@ impl ExternalTextureRegistry {
             operation.image.access.borrow_mut().abandon();
         }
         self.operations.borrow_mut().clear();
-        self.commands.borrow_mut().clear();
+        self.ownership.take();
         self.waits.borrow_mut().clear();
         self.binary_waits.borrow_mut().clear();
         self.signals.borrow_mut().clear();
