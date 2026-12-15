@@ -43,12 +43,19 @@ impl SyncFileWait {
 
     /// The fence must cover all producer writes to the fully initialized image.
     pub unsafe fn import(owner: &Arc<Device>, fd: BorrowedFd<'_>) -> Result<Arc<Self>, String> {
+        if !Self::ready(fd)? {
+            return Err("SYNC_FD is not ready for enqueue".into());
+        }
+        unsafe { Self::import_ready(owner, fd) }
+    }
+
+    /// The same borrowed producer fence must have passed ready() during this acquisition.
+    pub(in crate::device::wgpu) unsafe fn import_ready(
+        owner: &Arc<Device>, fd: BorrowedFd<'_>,
+    ) -> Result<Arc<Self>, String> {
         owner.check().map_err(|error| error.to_string())?;
         if !owner.supports_sync_file_import() {
             return Err("SYNC_FD import unavailable".into());
-        }
-        if !Self::ready(fd)? {
-            return Err("SYNC_FD is not ready for enqueue".into());
         }
         let fd = fd.try_clone_to_owned().map_err(|error| error.to_string())?;
         let semaphore = unsafe {

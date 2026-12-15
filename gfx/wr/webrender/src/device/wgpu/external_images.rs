@@ -52,6 +52,9 @@ impl PendingExternalRelease {
         self.0.value
     }
     pub fn status(&self) -> ExternalReleaseStatus {
+        if self.0.state.borrow().complete() {
+            return ExternalReleaseStatus::Complete;
+        }
         let healthy = self.0.owner.poll().is_ok();
         let value = self
             .0
@@ -771,7 +774,9 @@ impl ExternalTextureRegistry {
         if !self.attached.get() {
             return Err("Native renderer is retired".into());
         }
-        self.poll()?;
+        if image.access.borrow().awaiting_first_acquire() {
+            self.poll()?;
+        }
         if image.family != vk::QUEUE_FAMILY_FOREIGN_EXT {
             return Err("Expected GL FOREIGN image".into());
         }
@@ -782,7 +787,7 @@ impl ExternalTextureRegistry {
         match action {
             Prepare::RecordFirstAcquire | Prepare::RecordAcquire => {
                 let result = (|| {
-                    let wait = unsafe { SyncFileWait::import(&self.owner, ready) }?;
+                    let wait = unsafe { SyncFileWait::import_ready(&self.owner, ready) }?;
                     self.barrier(image, true)?;
                     self.binary_waits.borrow_mut().push(wait);
                     MAY_HAVE_NATIVE_WORK.with(|work| work.set(true));
@@ -1099,6 +1104,9 @@ impl ExternalTextureRegistry {
             let batch = in_flight.pop_front().unwrap();
             if polled.is_ok() {
                 for operation in batch.operations {
+                    if let Some(record) = operation.release.as_ref().and_then(Weak::upgrade) {
+                        record.state.borrow_mut().retire_foreign();
+                    }
                     if operation.initial
                         && batch.submission != 0
                         && operation

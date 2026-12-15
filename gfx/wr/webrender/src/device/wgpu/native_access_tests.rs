@@ -168,3 +168,23 @@ fn cached_publication_needs_wrapped_release_and_completed_return() {
     a.abandon();
     assert!(!a.released_wrapped());
 }
+
+#[test]
+fn batch_retirement_only_completes_submitted_foreign_returns() {
+    let mut r = NativeReturn::recording(ReturnKind::Foreign, 7).unwrap();
+    r.retire_foreign();
+    assert!(!r.complete());
+    r.submitted().unwrap();
+    r.retire_foreign();
+    assert!(r.complete());
+    assert_eq!(r.status(false, Err(())), ReturnStatus::Complete);
+    let mut failed = NativeReturn::recording(ReturnKind::Foreign, 8).unwrap();
+    failed.submitted().unwrap();
+    failed.abandon();
+    failed.retire_foreign();
+    assert_eq!(failed.status(true, Ok(8)), ReturnStatus::Abandoned);
+    let mut vk = NativeReturn::recording(ReturnKind::Vulkan, 9).unwrap();
+    vk.submitted().unwrap();
+    vk.retire_foreign();
+    assert_eq!(vk.status(true, Ok(9)), ReturnStatus::Submitted(9));
+}

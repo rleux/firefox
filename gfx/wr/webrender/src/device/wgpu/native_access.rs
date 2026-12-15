@@ -130,6 +130,10 @@ impl NativeAccess {
         self.wrapped && !self.abandoned && !self.acquired && self.recording.is_none()
     }
 
+    pub(super) fn awaiting_first_acquire(&self) -> bool {
+        self.first_acquire.is_some()
+    }
+
     pub(super) fn may_sample(&self, batch: u64) -> bool {
         !self.abandoned
             && self.wrapped
@@ -245,6 +249,13 @@ impl NativeReturn {
 
     pub(super) fn complete(&self) -> bool {
         matches!(self.stage, ReturnStage::Complete)
+    }
+
+    /// The retiring batch has observed both core completion and all its signal points.
+    pub(super) fn retire_foreign(&mut self) {
+        if self.kind == ReturnKind::Foreign && matches!(self.stage, ReturnStage::Submitted) {
+            self.stage = ReturnStage::Complete;
+        }
     }
 
     /// The owner checks device failure first; only the consumer may signal this timeline.
