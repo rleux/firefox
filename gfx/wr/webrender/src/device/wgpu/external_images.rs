@@ -12,6 +12,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, VecDeque},
     convert::TryFrom,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -210,7 +211,36 @@ struct View {
     opaque: bool,
 }
 
+struct ForeignImport {
+    fd: OwnedFd,
+    image: Rc<NativeImage>,
+    bytes: u64,
+    frame: u64,
+}
+
+fn same_file(fd: BorrowedFd<'_>, retained: &OwnedFd) -> bool {
+    // Linux F_DUPFD_QUERY compares open file descriptions. Unsupported means a miss.
+    const F_DUPFD_QUERY: libc::c_int = 1027;
+    unsafe { libc::fcntl(fd.as_raw_fd(), F_DUPFD_QUERY, retained.as_raw_fd()) == 1 }
+}
+
+#[test]
+fn foreign_file_identity_rejects_independent_opens() {
+    use std::os::fd::AsFd;
+    let a = std::fs::File::open("/dev/null").unwrap();
+    let b = std::fs::File::open("/dev/null").unwrap();
+    let retained = a.as_fd().try_clone_to_owned().unwrap();
+    assert!(!same_file(b.as_fd(), &retained));
+    if same_file(a.as_fd(), &retained) {
+        let duplicate = a.try_clone().unwrap();
+        drop(a);
+        assert!(same_file(duplicate.as_fd(), &retained));
+    }
+}
+
 pub struct ExternalTextureRegistry {
+    foreign_imports: RefCell<VecDeque<ForeignImport>>,
+    import_frame: Cell<u64>,
     owner: Arc<Device>,
     views: RefCell<HashMap<u32, View>>,
     next_id: Cell<u32>,
@@ -338,6 +368,8 @@ impl ExternalTextureRegistry {
         let context = Rc::new(Self {
             owner: owner.clone(),
             views: RefCell::new(HashMap::new()),
+            foreign_imports: RefCell::new(VecDeque::new()),
+            import_frame: Cell::new(0),
             next_id: Cell::new(0),
             #[cfg(feature = "shared-webgpu")]
             shared_views: RefCell::new(HashMap::new()),
@@ -404,6 +436,12 @@ impl ExternalTextureRegistry {
     }
     pub(super) fn begin_frame(&self) {
         self.frame_active.set(true);
+        let frame = self.import_frame.get().wrapping_add(1);
+        self.import_frame.set(frame);
+        let mut cache = self.foreign_imports.borrow_mut();
+        while cache.front().is_some_and(|entry| frame.wrapping_sub(entry.frame) > 60) {
+            cache.pop_front();
+        }
     }
     pub(super) fn end_frame(&self) {
         self.frame_active.set(false);
@@ -414,6 +452,58 @@ impl ExternalTextureRegistry {
     pub fn import_foreign(&self, allocation: Arc<DmaBufImage>) -> Result<Rc<NativeImage>, String> {
         self.import_with_family(allocation, vk::QUEUE_FAMILY_FOREIGN_EXT)
     }
+    /// The caller holds the producer's publication lock for the current generation.
+    /// The same initialization and synchronization requirements as import_foreign_rgb apply.
+    pub unsafe fn import_foreign_publication(
+        &self,
+        fd: BorrowedFd<'_>,
+        node: BorrowedFd<'_>,
+        layout: super::ForeignRgbLayout,
+    ) -> Result<Rc<NativeImage>, String> {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        self.owner.check_foreign_node(node)?;
+        let d = layout.descriptor;
+        let frame = self.import_frame.get();
+        let mut cache = self.foreign_imports.borrow_mut();
+        let found = cache.iter().position(|entry| {
+            let old = entry.image.descriptor();
+            old.size == d.size && old.format == d.format && old.modifier == d.modifier
+                && old.offset == d.offset && old.row_pitch == d.row_pitch
+                && Rc::strong_count(&entry.image) == 1
+                && entry.image.access.borrow().released_wrapped()
+                && entry.image.receipt.borrow().as_ref()
+                    .is_some_and(|r| r.0.state.borrow().complete())
+                && same_file(fd, &entry.fd)
+        });
+        if let Some(i) = found {
+            let mut entry = cache.remove(i).unwrap();
+            entry.frame = frame;
+            // Keep the monotonic release timeline, but never return an old publication's receipt.
+            entry.image.receipt.take();
+            let image = entry.image.clone();
+            cache.push_back(entry);
+            return Ok(image);
+        }
+        let allocation = unsafe { self.owner.import_dma_buf_impl(fd, d, false) }?;
+        let image = self.import_foreign(allocation)?;
+        if let Ok(owned) = fd.try_clone_to_owned() {
+            let file = std::fs::File::from(owned);
+            if let Ok(meta) = file.metadata() {
+                let bytes = meta.len();
+                if bytes != 0 && bytes <= LIMIT {
+                    let mut size = cache.iter().map(|e| e.bytes).sum::<u64>();
+                    while cache.len() >= 8 || size + bytes > LIMIT {
+                        size -= cache.pop_front().unwrap().bytes;
+                    }
+                    cache.push_back(ForeignImport {
+                        fd: file.into(), image: image.clone(), bytes, frame,
+                    });
+                }
+            }
+        }
+        Ok(image)
+    }
+
     fn import_with_family(
         &self,
         allocation: Arc<DmaBufImage>,
@@ -1089,6 +1179,7 @@ impl ExternalTextureRegistry {
         Ok(())
     }
     pub(super) fn abort(&self) {
+        self.foreign_imports.borrow_mut().clear();
         for view in self.views.borrow().values() {
             view.image.access.borrow_mut().abandon();
         }
@@ -1102,6 +1193,7 @@ impl ExternalTextureRegistry {
         self.signals.borrow_mut().clear();
     }
     pub(super) fn close(&self) {
+        self.foreign_imports.borrow_mut().clear();
         self.attached.set(false);
         if self.views.borrow().is_empty() && !self.pending_work() {
             return;

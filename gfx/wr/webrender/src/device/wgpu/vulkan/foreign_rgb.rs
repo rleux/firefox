@@ -10,7 +10,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug)]
 pub struct ForeignRgbLayout {
-    descriptor: DmaBufImageDescriptor,
+    pub(in crate::device::wgpu) descriptor: DmaBufImageDescriptor,
 }
 impl ForeignRgbLayout {
     pub fn new(
@@ -84,6 +84,13 @@ impl Device {
         render_node: BorrowedFd<'_>,
         layout: ForeignRgbLayout,
     ) -> Result<Arc<DmaBufImage>, String> {
+        self.check_foreign_node(render_node)?;
+        unsafe { self.import_dma_buf_impl(fd, layout.descriptor, false) }
+    }
+
+    pub(in crate::device::wgpu) fn check_foreign_node(
+        &self, render_node: BorrowedFd<'_>,
+    ) -> Result<(), String> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         if unsafe { libc::fstat(render_node.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
             return Err("Invalid producer render-node FD".into());
@@ -98,6 +105,6 @@ impl Device {
         {
             return Err("Producer render-node identity mismatch".into());
         }
-        unsafe { self.import_dma_buf_impl(fd, layout.descriptor, false) }
+        Ok(())
     }
 }

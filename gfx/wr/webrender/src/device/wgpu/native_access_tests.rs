@@ -148,3 +148,23 @@ fn uncertain_native_completion_abandons_instead_of_releasing() {
     assert_eq!(receipt.status(true, Err(())), ReturnStatus::Abandoned);
     assert_eq!(receipt.status(true, Ok(9)), ReturnStatus::Abandoned);
 }
+
+#[test]
+fn cached_publication_needs_wrapped_release_and_completed_return() {
+    let mut a = wrapped();
+    assert!(!a.released_wrapped());
+    a.release(2).unwrap();
+    assert!(!a.released_wrapped());
+    a.submitted(2, 5).unwrap();
+    assert!(a.released_wrapped());
+    let mut r = NativeReturn::recording(ReturnKind::Foreign, 7).unwrap();
+    r.submitted().unwrap();
+    assert_eq!(r.status(true, Ok(6)), ReturnStatus::Pending);
+    assert!(!r.complete());
+    assert_eq!(r.status(true, Ok(7)), ReturnStatus::Complete);
+    assert!(r.complete());
+    assert_eq!(a.prepare(3), Ok(Prepare::RecordAcquire));
+    assert!(!a.released_wrapped());
+    a.abandon();
+    assert!(!a.released_wrapped());
+}

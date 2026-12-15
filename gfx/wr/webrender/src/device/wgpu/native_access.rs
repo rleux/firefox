@@ -126,6 +126,10 @@ impl NativeAccess {
                 .map_or(self.acquired, |recording| recording.acquired)
     }
 
+    pub(super) fn released_wrapped(&self) -> bool {
+        self.wrapped && !self.abandoned && !self.acquired && self.recording.is_none()
+    }
+
     pub(super) fn may_sample(&self, batch: u64) -> bool {
         !self.abandoned
             && self.wrapped
@@ -237,6 +241,10 @@ impl NativeReturn {
         if !matches!(self.stage, ReturnStage::Complete) {
             self.stage = ReturnStage::Abandoned;
         }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        matches!(self.stage, ReturnStage::Complete)
     }
 
     /// The owner checks device failure first; only the consumer may signal this timeline.

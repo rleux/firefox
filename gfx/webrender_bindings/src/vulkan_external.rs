@@ -833,12 +833,11 @@ mod enabled {
         images: &WrVulkanExternalImages,
         d: &WrVulkanForeignRgbDescriptor,
     ) -> Result<ImportedImage, String> {
-        let allocation = images.registry.device().import_foreign_rgb(
+        let raw = images.registry.import_foreign_publication(
             fd(&d.fd)?,
             fd(&d.render_node_fd)?,
             foreign_layout(d)?,
         )?;
-        let raw = images.registry.import_foreign(allocation)?;
         let handle = images.registry.register(&raw, false)?;
         Ok(ImportedImage {
             registry: images.registry.clone(),
