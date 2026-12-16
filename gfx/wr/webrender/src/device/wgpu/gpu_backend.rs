@@ -168,9 +168,18 @@ impl wr::GpuBackend for RenderDevice {
     fn present_result(&self) -> Option<wr::PresentResult> {
         self.surface.as_ref().and_then(|s| s.outcome)
     }
-    fn window_buffer_age(&mut self, target: DrawTarget) -> Option<usize> {
-        if !self.surface.as_ref().is_some_and(|surface| surface.uses_buffer_age()) {
-            return None;
+    fn tracks_window_damage(&self) -> bool {
+        self.surface.as_ref().is_some_and(|surface| surface.uses_buffer_age())
+    }
+    fn acquire_window_buffer(&mut self, target: DrawTarget, unchanged: bool) -> Option<usize> {
+        if unchanged && !self.capture_this_frame {
+            if let DrawTarget::Default { total_size, .. } = target {
+                let size = [total_size.width as u32, total_size.height as u32];
+                if self.surface.as_ref().unwrap().can_keep_presented_frame(size) {
+                    self.window_unchanged = true;
+                    return None;
+                }
+            }
         }
         Some(
             self.operation(|device| {

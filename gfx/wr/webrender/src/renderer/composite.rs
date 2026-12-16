@@ -1583,7 +1583,7 @@ impl Renderer {
                     );
                 }
                 CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
-                    let present_mode = if let Some(age) = self.device.window_buffer_age(draw_target) {
+                    let present_mode = if self.device.tracks_window_damage() {
                         let state = &frame.composite_state;
                         let eligible = matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
                             && frame.device_rect == DeviceIntRect::from_size(device_size)
@@ -1601,6 +1601,12 @@ impl Renderer {
                             None
                         };
                         let damage = damage.filter(|_| state.dirty_rects_are_valid && !self.force_redraw);
+                        // Buffer age counts presents. Decide before acquisition and
+                        // leave damage history untouched when no swap is needed.
+                        let unchanged = !frame.has_been_rendered && damage.is_some_and(|rect| rect.is_empty());
+                        let Some(age) = self.device.acquire_window_buffer(draw_target, unchanged) else {
+                            return;
+                        };
                         self.window_damage.redraw(device_size, age, damage, results)
                     } else {
                         present_mode

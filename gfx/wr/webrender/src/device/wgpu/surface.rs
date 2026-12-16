@@ -259,6 +259,10 @@ impl Surface {
             .as_ref()
             .is_some_and(|window| window.partial_redraw)
     }
+    pub fn can_keep_presented_frame(&self, size: [u32; 2]) -> bool {
+        !self.reconfigure && self.acquired.is_none() && self.outcome.is_none()
+            && self.config.as_ref().is_some_and(|c| [c.width, c.height] == size)
+    }
     pub fn buffer_age(&self) -> usize {
         if self.acquired.is_some() {
             self.buffer_age

@@ -539,7 +539,8 @@ fn native_surface_partial_redraw_preserves_other_pixels_and_resets_on_resize() {
     let mut reused = false;
     for _ in 0..12 {
         renderer.begin_frame().unwrap();
-        let age = renderer.window_buffer_age(target).unwrap();
+        assert!(renderer.tracks_window_damage());
+        let age = renderer.acquire_window_buffer(target, false).unwrap();
         let mut desc = RenderPassDescriptor {
             target,
             render_area: None,
@@ -588,10 +589,22 @@ fn native_surface_partial_redraw_preserves_other_pixels_and_resets_on_resize() {
         .enumerate()
         .all(|(i, &pixel)| pixel & 0xffffff == expected(i)));
 
+    // Stable empty damage must not acquire, advance history or present.
+    let previous = renderer.submitted;
+    renderer.begin_frame().unwrap();
+    assert_eq!(renderer.acquire_window_buffer(target, true), None);
+    assert_eq!(renderer.end_frame().unwrap(), previous);
+    assert_eq!(renderer.present_result(), None);
+    assert!(window
+        .pixels([64, 48])
+        .iter()
+        .enumerate()
+        .all(|(i, &pixel)| pixel & 0xffffff == expected(i)));
+
     window.resize([32, 24]);
     renderer.begin_frame().unwrap();
     let target = DrawTarget::new_default(DeviceIntSize::new(32, 24), true);
-    assert_eq!(renderer.window_buffer_age(target), Some(0));
+    assert_eq!(renderer.acquire_window_buffer(target, true), Some(0));
     renderer.end_frame().unwrap();
     renderer.deinit();
     drop(renderer);
