@@ -155,7 +155,13 @@ pub trait GpuBackend {
 
     fn present_result(&self) -> Option<PresentResult> { None }
 
-    fn window_buffer_age(&mut self, _target: DrawTarget) -> Option<usize> { None }
+    fn tracks_window_damage(&self) -> bool { false }
+
+    /// Acquire a damage-tracked window buffer and return its age. None means
+    /// the unchanged window can keep its last presentation without a swap.
+    fn acquire_window_buffer(&mut self, _target: DrawTarget, _unchanged: bool) -> Option<usize> {
+        unreachable!("backend does not track window damage")
+    }
 
     /// Polls completion without submitting work, including after a failed frame.
     fn gpu_submission_status(&mut self, _poll: bool) -> Result<Option<GpuSubmissionStatus>, String> { Ok(None) }

@@ -485,6 +485,7 @@ pub(in crate::device) struct RenderDevice {
     inside_frame: bool,
     capture_pending: bool,
     capture_this_frame: bool,
+    window_unchanged: bool,
     pub(super) submitted: core::SubmissionIndex,
     completed: core::SubmissionIndex,
     last_callback_submission: Arc<AtomicU64>,
@@ -577,6 +578,7 @@ impl RenderDevice {
             inside_frame: false,
             capture_pending: false,
             capture_this_frame: false,
+            window_unchanged: false,
             submitted: 0,
             completed: 0,
             last_callback_submission: Arc::new(AtomicU64::new(0)),
@@ -864,6 +866,7 @@ impl RenderDevice {
         );
         self.inside_frame = true;
         self.capture_this_frame = std::mem::take(&mut self.capture_pending);
+        self.window_unchanged = false;
         #[cfg(target_os = "linux")]
         if let Some(native) = &self.external_images {
             native.begin_frame();
@@ -878,6 +881,16 @@ impl RenderDevice {
         self.textures.begin_frame(self.frame);
         Ok(self.frame)
     }
+    fn has_recorded_work(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let native_work = self
+            .external_images
+            .as_ref()
+            .is_some_and(|native| native.recording_work());
+        #[cfg(not(target_os = "linux"))]
+        let native_work = false;
+        self.encoder.is_some() || !self.ordered_commands.is_empty() || native_work
+    }
     pub fn end_frame(&mut self) -> Result<core::SubmissionIndex> {
         if !self.inside_frame || self.pass.is_some() || self.skipped_pass {
             return Err("Vulkan frame has unfinished passes".into());
@@ -890,7 +903,13 @@ impl RenderDevice {
         } else {
             None
         };
-        let index = self.submit_inner(true)?;
+        // A skipped window needs no new queue serial. Offscreen commands
+        // and native ownership transfers still require a real submission.
+        let index = if self.window_unchanged && !had_output && !capture && !self.has_recorded_work() {
+            self.submitted
+        } else {
+            self.submit_inner(true)?
+        };
         if had_output || (capture && self.surface.is_some()) {
             let presented = self
                 .surface
@@ -911,14 +930,7 @@ impl RenderDevice {
             return Err("Invalid Vulkan resource-only frame finish".into());
         }
         self.collect_native_commands()?;
-        #[cfg(target_os = "linux")]
-        let native_work = self
-            .external_images
-            .as_ref()
-            .is_some_and(|native| native.recording_work());
-        #[cfg(not(target_os = "linux"))]
-        let native_work = false;
-        let index = if self.encoder.is_some() || !self.ordered_commands.is_empty() || native_work {
+        let index = if self.has_recorded_work() {
             self.submit_inner(false)?
         } else {
             self.poll()?;
