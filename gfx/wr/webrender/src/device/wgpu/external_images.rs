@@ -465,7 +465,11 @@ impl ExternalTextureRegistry {
         node: BorrowedFd<'_>,
         layout: super::ForeignRgbLayout,
     ) -> Result<Rc<NativeImage>, String> {
-        const LIMIT: u64 = 32 * 1024 * 1024;
+        // Several animated canvases can rotate through their buffers together.
+        // Keep room for three five-buffer streams without retaining larger images.
+        const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+        const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_IMPORTS: usize = 16;
         self.owner.check_foreign_node(node)?;
         let d = layout.descriptor;
         let frame = self.import_frame.get();
@@ -495,9 +499,9 @@ impl ExternalTextureRegistry {
             let file = std::fs::File::from(owned);
             if let Ok(meta) = file.metadata() {
                 let bytes = meta.len();
-                if bytes != 0 && bytes <= LIMIT {
+                if bytes != 0 && bytes <= MAX_IMAGE_BYTES {
                     let mut size = cache.iter().map(|e| e.bytes).sum::<u64>();
-                    while cache.len() >= 8 || size + bytes > LIMIT {
+                    while cache.len() >= MAX_IMPORTS || size + bytes > MAX_CACHE_BYTES {
                         size -= cache.pop_front().unwrap().bytes;
                     }
                     cache.push_back(ForeignImport {
