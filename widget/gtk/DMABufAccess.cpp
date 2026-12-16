@@ -19,7 +19,7 @@
 
 namespace mozilla::widget {
 
-enum AccessState : uint32_t { Idle, Reading, Writing, Abandoned, Retired };
+enum AccessState : uint32_t { Idle, Reading, Writing, Abandoned, Retired, ContendedReading };
 static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
 struct DMABufAccess::SharedState {
   uint32_t state;
@@ -72,7 +72,8 @@ DMABufAccess::~DMABufAccess() {
 }
 
 bool DMABufAccess::IsUsable() const {
-  return __atomic_load_n(&mShared->state, __ATOMIC_ACQUIRE) <= Writing;
+  const auto state = __atomic_load_n(&mShared->state, __ATOMIC_ACQUIRE);
+  return state <= Writing || state == ContendedReading;
 }
 
 DMABufAccess::LockResult DMABufAccess::TryLock(uint64_t aGeneration) {
@@ -85,7 +86,9 @@ DMABufAccess::LockResult DMABufAccess::TryLock(uint64_t aGeneration) {
     if (expected == Writing) {
       return LockResult::Stale;
     }
-    return expected == Reading ? LockResult::Busy : LockResult::Unusable;
+    return expected == Reading || expected == ContendedReading
+               ? LockResult::Busy
+               : LockResult::Unusable;
   }
   mHeld = Reading;
   if (!aGeneration || mShared->generation != aGeneration) {
@@ -110,10 +113,17 @@ DMABufAccess::LockResult DMABufAccess::WaitLock(uint64_t aGeneration,
     if (remaining <= 0) {
       return LockResult::Busy;
     }
+    // Mark the same word that FUTEX_WAIT checks, so unlock cannot miss a waiter.
+    uint32_t expected = Reading;
+    if (!__atomic_compare_exchange_n(&mShared->state, &expected, ContendedReading,
+                                     false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) &&
+        expected != ContendedReading) {
+      continue;
+    }
     const timespec timeout{static_cast<time_t>(remaining / 1000000000),
                            static_cast<long>(remaining % 1000000000)};
-    if (syscall(SYS_futex, &mShared->state, FUTEX_WAIT, Reading, &timeout,
-                nullptr, 0) < 0 &&
+    if (syscall(SYS_futex, &mShared->state, FUTEX_WAIT, ContendedReading,
+                &timeout, nullptr, 0) < 0 &&
         errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
       return LockResult::Unusable;
     }
@@ -162,26 +172,24 @@ bool DMABufAccess::TryRetire() {
     return false;
   }
   uint32_t expected = Idle;
-  const bool retired =
-      __atomic_compare_exchange_n(&mShared->state, &expected, Retired, false,
-                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-  if (retired) {
-    syscall(SYS_futex, &mShared->state, FUTEX_WAKE, INT_MAX, nullptr, nullptr,
-            0);
-  }
-  return retired;
+  return __atomic_compare_exchange_n(&mShared->state, &expected, Retired, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 void DMABufAccess::Unlock(bool aAbandon) {
   if (mHeld != Reading && mHeld != Writing) {
     return;
   }
+  const uint32_t next = aAbandon ? Abandoned : Idle;
   uint32_t expected = mHeld;
-  __atomic_compare_exchange_n(&mShared->state, &expected,
-                              aAbandon ? Abandoned : Idle, false,
-                              __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  if (!__atomic_compare_exchange_n(&mShared->state, &expected, next, false,
+                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED) &&
+      mHeld == Reading && expected == ContendedReading &&
+      __atomic_compare_exchange_n(&mShared->state, &expected, next, false,
+                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    syscall(SYS_futex, &mShared->state, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+  }
   mHeld = Idle;
-  syscall(SYS_futex, &mShared->state, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
 
 }  // namespace mozilla::widget
