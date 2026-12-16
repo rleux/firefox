@@ -179,7 +179,7 @@ RenderCompositorVulkan::RenderCompositorVulkan(
 
 RenderCompositorVulkan::~RenderCompositorVulkan() {
   MOZ_ASSERT(!mRenderer);
-  mCompletionTimer.Stop();
+  CancelCompletionPoll();
 }
 
 void RenderCompositorVulkan::UpdateWindowVisibility() {
@@ -215,7 +215,7 @@ void RenderCompositorVulkan::SetRenderer(Renderer* aRenderer,
                                          WindowId aWindowId) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   MOZ_ASSERT(!mRenderer || !aRenderer);
-  mCompletionTimer.Stop();
+  CancelCompletionPoll();
   mRenderer = aRenderer;
   mWindowId = aWindowId;
   mImageCapabilities.reset();
@@ -364,39 +364,63 @@ RenderedFrameId RenderCompositorVulkan::UpdateFrameId() {
   return frame;
 }
 
-void RenderCompositorVulkan::ScheduleCompletionPoll() {
-  if (!mFrames.HasPendingFrames()) {
-    mCompletionTimer.Stop();
-  } else if (!mCompletionTimer.IsRunning()) {
-    // Frame preparation polls too; this timer retires the last frame while idle.
-    mCompletionTimer.Start(base::TimeDelta::FromMilliseconds(16), this,
-                           &RenderCompositorVulkan::PollPendingFrames);
+void RenderCompositorVulkan::CancelCompletionPoll() {
+  if (isInList()) {
+    remove();
   }
+  mCompletionTimer.Stop();
 }
 
-bool RenderCompositorVulkan::PollCompletions() {
+void RenderCompositorVulkan::ScheduleCompletionPoll(bool aAfterNativePoll) {
+  if (!mFrames.HasPendingFrames()) {
+    CancelCompletionPoll();
+    return;
+  }
+  if (isInList() || mCompletionTimer.IsRunning()) {
+    return;
+  }
+  if (!aAfterNativePoll && mExternalImages &&
+      RenderThread::Get()->NativeImages().TrySharePoll(this)) {
+    return;
+  }
+
+  // A shared poll can run before the submission completes. Keep the
+  // original 16 ms fallback budget even if no more frames arrive.
+  constexpr uint32_t kFrameDelayMs = 16;
+  const auto delay = aAfterNativePoll
+                         ? kFrameDelayMs - VulkanImageRetirement::kReleaseDelayMs
+                         : kFrameDelayMs;
+  mCompletionTimer.Start(base::TimeDelta::FromMilliseconds(delay), this,
+                         &RenderCompositorVulkan::PollPendingFrames);
+}
+
+bool RenderCompositorVulkan::PollCompletions(bool aPollDevice) {
   if (!mRenderer || mFailed) {
     return false;
   }
   GpuSubmissionStatus status{};
-  if (wr_renderer_gpu_submission_status(mRenderer, &status, true) !=
+  if (wr_renderer_gpu_submission_status(mRenderer, &status, aPollDevice) !=
           WrGpuSubmissionResult::Available ||
       !mFrames.Poll(status)) {
     Fail();
     return false;
   }
   if (!mFrames.HasPendingFrames()) {
-    mCompletionTimer.Stop();
+    CancelCompletionPoll();
   }
   return true;
 }
 
-void RenderCompositorVulkan::PollPendingFrames() {
+void RenderCompositorVulkan::PollPendingFrames() { CheckPendingFrames(true); }
+
+void RenderCompositorVulkan::CheckPendingFrames(bool aPollDevice) {
   auto previous = mFrames.CompletedFrame();
-  if (!PollCompletions()) {
+  if (!PollCompletions(aPollDevice)) {
     return;
   }
-  ScheduleCompletionPoll();
+  if (mFrames.HasPendingFrames()) {
+    ScheduleCompletionPoll(/* aAfterNativePoll */ !aPollDevice);
+  }
   if (previous != mFrames.CompletedFrame()) {
     auto* thread = RenderThread::Get();
     if (thread && !thread->HasShutdown()) {
@@ -415,7 +439,7 @@ void RenderCompositorVulkan::WakeUp() {
 void RenderCompositorVulkan::Fail() {
   if (!mFailed) {
     mFailed = true;
-    mCompletionTimer.Stop();
+    CancelCompletionPoll();
     WakeUp();
   }
 }

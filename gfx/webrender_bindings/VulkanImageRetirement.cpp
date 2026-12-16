@@ -4,6 +4,7 @@
 
 #include "VulkanImageRetirement.h"
 
+#include "RenderCompositorVulkan.h"
 #include "RenderThread.h"
 
 namespace mozilla::wr {
@@ -14,7 +15,7 @@ void VulkanImageRetirement::Add(VulkanImageRelease&& aRelease,
   mPending.push_back({std::move(aRelease), std::move(aNotify)});
   mSharedPolls = 0;
   // Give submitted work time to finish. A pending acquire requests an earlier retry.
-  Arm(12);
+  Arm(kReleaseDelayMs);
 }
 void VulkanImageRetirement::Defer(std::function<void()>&& aCallback) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
@@ -36,6 +37,15 @@ void VulkanImageRetirement::Arm(uint32_t aDelayMs) {
   mTimer.Start(base::TimeDelta::FromMilliseconds(aDelayMs), this,
                &VulkanImageRetirement::Poll);
 }
+bool VulkanImageRetirement::TrySharePoll(RenderCompositorVulkan* aCompositor) {
+  MOZ_ASSERT(RenderThread::IsInRenderThread());
+  if (!mTimer.IsRunning() || mPending.empty() || mPollDelayMs > kReleaseDelayMs) {
+    return false;
+  }
+  mFramePolls.insertBack(aCompositor);
+  return true;
+}
+
 void VulkanImageRetirement::Schedule() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   uint64_t workId = 0;
@@ -46,13 +56,18 @@ void VulkanImageRetirement::Schedule() {
   } else if (mTimer.IsRunning()) {
     return;
   }
-  Arm(mPending.empty() || !mCallbacks.empty() ? 2 : 12);
+  Arm(mPending.empty() || !mCallbacks.empty() ? 2 : kReleaseDelayMs);
 }
 void VulkanImageRetirement::Poll() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   bool nativeProgress = false;
   const bool nativePending =
       wr_vulkan_process_native_work(nullptr, &nativeProgress);
+  // Native retirement has just driven device callbacks. Consume their
+  // published completion before invoking potentially reentrant release code.
+  while (auto* compositor = mFramePolls.popFirst()) {
+    compositor->CheckPendingFrames(/* aPollDevice */ false);
+  }
   size_t remaining = mPending.size();
   while (remaining--) {
     auto entry = std::move(mPending.front());
@@ -92,6 +107,7 @@ void VulkanImageRetirement::Poll() {
 void VulkanImageRetirement::BeginShutdown() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   mShuttingDown = true;
+  mFramePolls.clear();
   mTimer.Stop();
 }
 void VulkanImageRetirement::FinishShutdown() {

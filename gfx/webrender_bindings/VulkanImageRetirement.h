@@ -10,13 +10,18 @@
 
 #include "RenderTextureHost.h"
 #include "base/timer.h"
+#include "mozilla/LinkedList.h"
 
 namespace mozilla::wr {
+class RenderCompositorVulkan;
+
 class VulkanImageRetirement final {
  public:
+  static constexpr uint32_t kReleaseDelayMs = 12;
   using Callback = std::function<void(uint64_t, WrVulkanReleaseStatus)>;
   void Add(VulkanImageRelease&&, Callback&&);
   void Defer(std::function<void()>&&);
+  bool TrySharePoll(RenderCompositorVulkan* aCompositor);
   void Schedule();
   void RetrySoon();
   void Poll();
@@ -31,6 +36,8 @@ class VulkanImageRetirement final {
   };
   std::deque<Entry> mPending;
   std::deque<std::function<void()>> mCallbacks;
+  // Non-owning. Each compositor can join a pending poll only once.
+  LinkedList<RenderCompositorVulkan> mFramePolls;
   base::OneShotTimer<VulkanImageRetirement> mTimer;
   bool mShuttingDown = false;
   uint32_t mSharedPolls = 0;
