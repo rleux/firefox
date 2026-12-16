@@ -1035,8 +1035,6 @@ impl Renderer {
     /// Should be called before `render()`, as texture cache updates are done here.
     pub fn update(&mut self) -> bool {
         tracy_rs::profile_scope!("update");
-        self.update_blocked_on_images = false;
-
         // Pull any pending results and return the most recent.
         while let Some(msg) = self.get_next_result_msg() {
             let ready = match &msg {
@@ -1057,6 +1055,7 @@ impl Renderer {
                 break;
             }
 
+            let resumed = mem::take(&mut self.update_blocked_on_images);
             match msg {
                 ResultMsg::PublishPipelineInfo(pipeline_info) => {
                     self.merge_pipeline_info(pipeline_info);
@@ -1092,8 +1091,16 @@ impl Renderer {
                     }
 
                     self.merge_pipeline_info(pipeline_info);
+                    // A blocked flush consumed the replacement's frame notification.
+                    // The wakeup that finishes the old frame offscreen may be update-only.
+                    // Retry the replacement with its own presentation intent, or continuous
+                    // publications can leave every frame drawn only by flush_document.
+                    if resumed {
+                        self.pending_external_documents.insert(document_id, doc.frame.present);
+                    } else {
+                        self.pending_external_documents.remove(&document_id);
+                    }
                     self.active_documents.insert(document_id, doc);
-                    self.pending_external_documents.remove(&document_id);
 
                     // IMPORTANT: The pending texture cache updates must be applied
                     //            *after* the previous frame has been rendered above

@@ -638,7 +638,9 @@ fn vulkan_pending_preserves_cached_frame_replacement_cleanup_and_offscreen_fifo(
             native_surface_updates: Vec::new(),
         }
     }
-    for mode in 0..3 {
+    for mode in 0..4 {
+        let replacement = matches!(mode, 0 | 3);
+        let present = mode == 0;
         let (mut renderer, mut api, rx) = renderer();
         let registry = renderer.wgpu_external_textures().unwrap();
         let producer = Producer::new();
@@ -726,7 +728,7 @@ fn vulkan_pending_preserves_cached_frame_replacement_cleanup_and_offscreen_fifo(
         assert!(renderer.render(size, 0).unwrap().external_images_pending);
         let snapshot = renderer.gpu_buffer_last_data_f.clone();
         let notices = Arc::new(AtomicUsize::new(0));
-        if mode == 0 {
+        if replacement {
             let mut transaction = Transaction::new();
             transaction.update_image(
                 cpu,
@@ -745,7 +747,7 @@ fn vulkan_pending_preserves_cached_frame_replacement_cleanup_and_offscreen_fifo(
                 ColorF::WHITE,
             );
             transaction.set_display_list(Epoch(1), api.get_namespace_id(), builder.end());
-            transaction.generate_frame(2, true, false, RenderReasons::TESTING);
+            transaction.generate_frame(2, present, false, RenderReasons::TESTING);
             api.send_transaction(document, transaction);
             rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
         } else {
@@ -787,17 +789,26 @@ fn vulkan_pending_preserves_cached_frame_replacement_cleanup_and_offscreen_fifo(
             std::thread::yield_now();
         }
         assert!(renderer.pending_result_msg.is_none());
-        if mode == 0 {
+        if replacement {
             assert!(renderer.active_documents[&document]
                 .frame
                 .deferred_resolves
                 .is_empty());
-            assert!(!renderer.render(size, 0).unwrap().external_images_pending);
-            assert_eq!(
-                capture(&mut renderer, size),
-                [0, 255, 0, 255].repeat((32 * 16) as usize)
-            );
+            // The original notifier was consumed by the blocked update. Gecko
+            // gets only a wakeup now, so it must know whether to draw the window.
+            assert_eq!(renderer.pending_native_document_present(), Some(present));
+            assert!(renderer.flush_pipeline_info().epochs.is_empty());
+            let target = if present { size } else { DeviceIntSize::zero() };
+            assert!(!renderer.render(target, 0).unwrap().external_images_pending);
+            assert_eq!(renderer.pending_native_document_present(), None);
+            if present {
+                assert_eq!(
+                    capture(&mut renderer, size),
+                    [0, 255, 0, 255].repeat((32 * 16) as usize)
+                );
+            }
         } else {
+            assert_eq!(renderer.pending_native_document_present(), None);
             assert!(renderer.active_documents.is_empty());
             if mode == 2 {
                 assert_eq!(renderer.notifications.len(), 1);
