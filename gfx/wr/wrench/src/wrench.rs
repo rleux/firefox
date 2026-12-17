@@ -353,6 +353,8 @@ impl Wrench {
             compositor_config,
             enable_debugger: !window.is_vulkan(),
             shader_warmup: std::env::var_os("WRENCH_SHADER_WARMUP").is_some(),
+            circular_scroll_margin: std::env::var("WR_CIRCULAR_SCROLL_MARGIN")
+                .ok().map(|value| value.parse().expect("expected an integer scroll margin")),
             ..Default::default()
         };
 

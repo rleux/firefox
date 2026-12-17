@@ -1869,6 +1869,14 @@ fn prepare_tiled_picture_surface(
 
             at_least_one_tile_visible = true;
 
+            // Other sub-slices and columns must have independent storage.
+            let mut ring = tile_cache.scroll_ring.as_mut().filter(|_| {
+                sub_slice_index == 0 && tile.tile_offset.x == 0
+                    && matches!(tile.surface, Some(TileSurface::Texture { .. }))
+            });
+            let slot = ring.as_ref().map_or(0, |ring| ring.slot(tile.tile_offset.y));
+            let offset = DeviceIntVector2D::new(0, slot * tile_cache.current_tile_size.height);
+
             // A tile whose backing surface was lost was invalidated by `cull_tiles`.
             if let Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::TextureCache { handle: Some(handle) } }) = tile.surface.as_ref() {
                 if frame_state.resource_cache.picture_textures.entry_exists(handle) {
@@ -1921,13 +1929,21 @@ fn prepare_tiled_picture_surface(
                 if let TileSurface::Texture { ref mut descriptor } = tile.surface.as_mut().unwrap() {
                     match descriptor {
                         SurfaceTextureDescriptor::TextureCache { ref mut handle } => {
-
-                            frame_state.resource_cache.picture_textures.update(
-                                tile_cache.current_tile_size,
-                                handle,
-                                &mut frame_state.resource_cache.texture_cache.next_id,
-                                &mut frame_state.resource_cache.texture_cache.pending_updates,
-                            );
+                            let cache = &mut frame_state.resource_cache;
+                            if let Some(ring) = ring.as_deref_mut() {
+                                *handle = Some(ring.request(cache));
+                                if ring.log {
+                                    eprintln!("WR ring {:?} band={} slot={} handle={:?}",
+                                        ring.size, tile.tile_offset.y, slot, handle);
+                                }
+                            } else {
+                                cache.picture_textures.update(
+                                    tile_cache.current_tile_size,
+                                    handle,
+                                    &mut cache.texture_cache.next_id,
+                                    &mut cache.texture_cache.pending_updates,
+                                );
+                            }
                         }
                         SurfaceTextureDescriptor::Native { id } => {
                             if id.is_none() {
@@ -2034,7 +2050,7 @@ fn prepare_tiled_picture_surface(
                                 surface: StaticRenderTaskSurface::PictureCache {
                                     surface,
                                 },
-                                rect: composite_task_size.into(),
+                                rect: DeviceIntRect::from_size(composite_task_size).translate(offset),
                             },
                             RenderTaskKind::new_picture(
                                 composite_task_size,
@@ -2044,8 +2060,8 @@ fn prepare_tiled_picture_surface(
                                 // raster == surface implicitly for picture cache tiles
                                 surface_spatial_node_index,
                                 device_pixel_scale,
-                                Some(scissor_rect),
-                                Some(valid_rect),
+                                Some(scissor_rect.translate(offset)),
+                                Some(valid_rect.translate(offset)),
                                 Some(clear_color),
                                 cmd_buffer_index,
                                 false,
@@ -2104,12 +2120,21 @@ fn prepare_tiled_picture_surface(
             let composite_tile = CompositeTile {
                 kind: tile_kind(&surface, is_opaque),
                 surface,
-                local_rect: match tile.scrollbar_source_y {
-                    Some(y) => {
+                // Position the whole texture so this band samples its physical
+                // slot. Clipping still uses the band's actual valid bounds.
+                local_rect: match (ring, tile.scrollbar_source_y) {
+                    (Some(ring), _) => {
+                        let mut rect = tile.cached_surface.local_rect;
+                        let height = tile_cache.current_tile_size.height as f32 / device_pixel_scale.0;
+                        rect.min.y = (tile.tile_offset.y - slot) as f32 * height;
+                        rect.max.y = rect.min.y + ring.size.height as f32 / device_pixel_scale.0;
+                        rect
+                    }
+                    (None, Some(y)) => {
                         let dy = tile.cached_surface.current_descriptor.local_valid_rect.min.y - y;
                         tile.cached_surface.local_rect.translate(euclid::vec2(0.0, dy))
                     }
-                    None => tile.cached_surface.local_rect,
+                    (None, None) => tile.cached_surface.local_rect,
                 },
                 local_valid_rect: tile.cached_surface.current_descriptor.local_valid_rect,
                 local_dirty_rect: tile.cached_surface.local_dirty_rect,
@@ -2125,6 +2150,26 @@ fn prepare_tiled_picture_surface(
             // Now that the tile is valid, reset the dirty rect.
             tile.cached_surface.local_dirty_rect = PictureRect::zero();
             tile.cached_surface.is_valid = true;
+        }
+
+        if sub_slice_index == 0 && tile_cache.scroll_ring.is_some() {
+            // Adjacent bands with identical sampling and coverage form one
+            // quad. At the wrap point the texture origins differ.
+            let tiles = &mut sub_slice.composite_tiles;
+            tiles.sort_unstable_by(|a, b| a.local_valid_rect.min.y.total_cmp(&b.local_valid_rect.min.y));
+            tiles.dedup_by(|next, prev| {
+                let (CompositeTileSurface::Texture { surface: a }, CompositeTileSurface::Texture { surface: b }) =
+                    (&next.surface, &prev.surface) else { return false };
+                let lower = next.local_valid_rect;
+                let upper = prev.local_valid_rect;
+                if a != b || next.kind != prev.kind || next.local_rect != prev.local_rect
+                    || lower.min.y != upper.max.y || lower.min.x != upper.min.x || lower.max.x != upper.max.x {
+                    return false;
+                }
+                prev.local_valid_rect.max.y = lower.max.y;
+                prev.local_dirty_rect = prev.local_dirty_rect.union(&next.local_dirty_rect);
+                true
+            });
         }
 
         // Sort the tile descriptor lists, since iterating values in the tile_cache.tiles

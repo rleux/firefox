@@ -8500,6 +8500,21 @@
   mirror: once
   rust: true
 
+# Experimental circular backing for vertically scrolling Vulkan picture slices.
+# Both preferences take effect when the renderer is created.
+- name: gfx.webrender.vulkan.circular-scroll
+  type: bool
+  value: false
+  mirror: once
+  rust: true
+
+# Retain up to 2048 extra device pixels on each side, rounded to raster bands.
+- name: gfx.webrender.vulkan.circular-scroll-margin
+  type: RelaxedAtomicInt32
+  value: 128
+  mirror: always
+  rust: true
+
 # Enable descriptor heaps on the Vulkan WebRender wrapper. Requires a restart.
 - name: gfx.webrender.vulkan.descriptor_heap
   type: bool

@@ -68,6 +68,8 @@ pub struct FrameBuilderConfig {
     pub background_color: Option<ColorF>,
     pub compositor_kind: CompositorKind,
     pub tile_size_override: Option<DeviceIntSize>,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub circular_scroll_margin: Option<i32>,
     pub max_surface_override: Option<usize>,
     pub max_depth_ids: i32,
     pub max_target_size: i32,

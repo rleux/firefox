@@ -1449,6 +1449,7 @@ fn placeholder_frame_builder_config() -> FrameBuilderConfig {
         background_color: None,
         compositor_kind: CompositorKind::default(),
         tile_size_override: None,
+        circular_scroll_margin: None,
         max_surface_override: None,
         max_depth_ids: 1,
         max_target_size: 2048,
@@ -2248,6 +2249,8 @@ pub unsafe extern "C" fn wr_window_new(
         compositor_config,
         enable_gpu_markers,
         picture_tile_size,
+        circular_scroll_margin: static_prefs::pref!("gfx.webrender.vulkan.circular-scroll")
+            .then(|| static_prefs::pref!("gfx.webrender.vulkan.circular-scroll-margin")),
         texture_cache_config,
         reject_software_rasterizer,
         low_quality_pinch_zoom,

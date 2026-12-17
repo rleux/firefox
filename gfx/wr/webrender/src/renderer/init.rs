@@ -210,6 +210,8 @@ pub struct WebRenderOptions {
     pub compositor_config: CompositorConfig,
     pub enable_gpu_markers: bool,
     pub picture_tile_size: Option<DeviceIntSize>,
+    /// Extra cached device pixels above and below a Vulkan scrolling slice.
+    pub circular_scroll_margin: Option<i32>,
     pub texture_cache_config: TextureCacheConfig,
     /// If true, we'll use instanced vertex attributes. Each instace is a quad.
     /// If false, we'll duplicate the instance attributes per vertex and issue
@@ -301,6 +303,7 @@ impl Default for WebRenderOptions {
             compositor_config: CompositorConfig::default(),
             enable_gpu_markers: true,
             picture_tile_size: None,
+            circular_scroll_margin: None,
             texture_cache_config: TextureCacheConfig::DEFAULT,
             // Disabling instancing means more vertex data to upload and potentially
             // process by the vertex shaders.
@@ -584,6 +587,7 @@ pub fn create_webrender_instance(
         }
     };
 
+    let vulkan = device.api_info().kind == crate::GraphicsApi::Vulkan;
     let config = FrameBuilderConfig {
         default_font_render_mode,
         dual_source_blending_is_supported: use_dual_source_blending,
@@ -597,6 +601,11 @@ pub fn create_webrender_instance(
         background_color: Some(options.clear_color),
         compositor_kind,
         tile_size_override: None,
+        circular_scroll_margin: if vulkan {
+            options.circular_scroll_margin.map(|m| m.clamp(0, 2048))
+        } else {
+            None
+        },
         max_surface_override: None,
         max_depth_ids: device.max_depth_ids(),
         max_target_size: max_internal_texture_size,
@@ -764,7 +773,6 @@ pub fn create_webrender_instance(
 
     let gpu_profiler = device.create_gpu_profiler(options.enable_gpu_markers);
 
-    let vulkan = device.api_info().kind == crate::GraphicsApi::Vulkan;
     let mut renderer = Renderer {
         result_rx,
         update_blocked_on_images: false,

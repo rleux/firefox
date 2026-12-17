@@ -33,3 +33,4 @@ scale(*) == scroll-generation-4.yaml scroll-generation-ref.yaml
 == svgfe-ext-scroll-offset.yaml svgfe-ext-scroll-offset-ref.yaml
 == svgfe-backdrop-ext-scroll-offset.yaml svgfe-backdrop-ext-scroll-offset-ref.yaml
 == svgfe-backdrop-async-scroll.yaml svgfe-backdrop-async-scroll-ref.yaml
+== circular-scroll.yaml circular-scroll-ref.yaml

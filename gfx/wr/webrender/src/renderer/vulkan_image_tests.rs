@@ -117,6 +117,77 @@ fn vulkan_renderer_tiles_images_that_prefer_compositor_surfaces() {
 
 #[test]
 #[ignore = "Requires Vulkan and the Khronos validation layer"]
+fn vulkan_circular_scroll_wraps_and_reverses() {
+    validation_logging();
+    let (tx, rx) = mpsc::channel();
+    let (mut renderer, sender) = crate::create_webrender_instance(
+        GpuBackendConfig::Vulkan(Options { validation: true, ..Default::default() }),
+        Box::new(Notice(tx)),
+        crate::WebRenderOptions {
+            circular_scroll_margin: Some(128),
+            enable_debugger: false,
+            ..Default::default()
+        },
+        None,
+    ).unwrap();
+    let mut api = sender.create_api();
+    let size = DeviceIntSize::new(384, 384);
+    let document = api.add_document(size);
+    let pipeline = PipelineId(0, 0);
+    let scroll_id = ExternalScrollId(1, pipeline);
+    let mut builder = DisplayListBuilder::new(pipeline);
+    builder.begin(60.0);
+    let full = LayoutRect::from_size(LayoutSize::new(384.0, 4096.0));
+    let scroll = builder.define_scroll_frame(
+        SpatialId::root_scroll_node(pipeline), scroll_id, full,
+        LayoutRect::from_size(LayoutSize::new(384.0, 384.0)),
+        LayoutVector2D::zero(), 0, HasScrollLinkedEffect::No,
+    );
+    let common = CommonItemProperties::new(full, SpaceAndClipInfo {
+        spatial_id: scroll,
+        clip_chain_id: ClipChainId::INVALID,
+    });
+    for i in 0..64 {
+        builder.push_rect(
+            &common,
+            LayoutRect::from_origin_and_size(
+                LayoutPoint::new(0.0, (i * 64) as f32), LayoutSize::new(384.0, 64.0),
+            ),
+            ColorF::new((i * 4) as f32 / 255.0, 0.0, 1.0, 1.0),
+        );
+    }
+    let mut transaction = Transaction::new();
+    transaction.set_root_pipeline(pipeline);
+    transaction.set_display_list(Epoch(0), api.get_namespace_id(), builder.end());
+    api.send_transaction(document, transaction);
+    let offsets = [0usize, 1, 255, 256, 511, 700, 900, 1024, 1101, 900, 3712, 255, 0];
+    for (frame, &offset) in offsets.iter().enumerate() {
+        let mut transaction = Transaction::new();
+        transaction.set_scroll_offsets(scroll_id, vec![SampledScrollOffset {
+            offset: LayoutVector2D::new(0.0, offset as f32), generation: 0,
+        }]);
+        transaction.generate_frame(frame as u64 + 1, true, false, RenderReasons::TESTING);
+        api.send_transaction(document, transaction);
+        rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        renderer.update();
+        renderer.render(size, 0).unwrap();
+        let pixels = capture(&mut renderer, size);
+        for y in 0..384 {
+            let at = (y * 384 + 192) * 4;
+            let red = ((offset + y) / 64 * 4) as u8;
+            assert_eq!(&pixels[at..at + 4], &[red, 0, 255, 255], "offset {offset}, y {y}");
+        }
+        // Verify the surface really used the 4-band ring rather than falling back.
+        assert!(renderer.active_documents[&document].frame.composite_state.tiles.iter()
+            .any(|t| t.local_rect.height() == 1024.0 && t.local_rect.width() == 384.0));
+    }
+    api.delete_document(document);
+    renderer.deinit();
+    assert_eq!(ERRORS.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[ignore = "Requires Vulkan and the Khronos validation layer"]
 fn vulkan_renderer_preserves_images_across_scroll_cycles() {
     validation_logging();
     let (tx, rx) = mpsc::channel();

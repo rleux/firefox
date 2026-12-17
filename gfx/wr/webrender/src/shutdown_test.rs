@@ -77,6 +77,7 @@ fn test_frame_config() -> FrameBuilderConfig {
         background_color: None,
         compositor_kind: CompositorKind::default(),
         tile_size_override: None,
+        circular_scroll_margin: None,
         max_surface_override: None,
         max_depth_ids: 1 << 16,
         max_target_size: 2048,

@@ -843,6 +843,50 @@ struct YuvSurfaceStability {
     seen_this_frame: bool,
 }
 
+// A scrolling slice retains WR's dependency tracking at band granularity.
+// All live bands in its primary column share a single texture. One extra
+// slot covers a viewport starting partway through a band.
+pub(crate) struct ScrollRing {
+    pub size: DeviceIntSize,
+    pub handle: Option<crate::picture_textures::PictureCacheTextureHandle>,
+    pub log: bool,
+}
+
+impl ScrollRing {
+    const BAND: i32 = 256;
+
+    fn layout(viewport: DeviceIntSize, margin: i32, limit: i32) -> Option<DeviceIntSize> {
+        if viewport.width <= 0 || viewport.height <= 0 ||
+            viewport.width > limit || viewport.height > limit {
+            return None;
+        }
+        let rows = (viewport.height + 2 * margin + Self::BAND - 1) / Self::BAND + 1;
+        let height = rows * Self::BAND;
+        (height <= limit).then_some(DeviceIntSize::new(viewport.width, height))
+    }
+
+    pub fn slot(&self, y: i32) -> i32 {
+        y.rem_euclid(self.size.height / Self::BAND)
+    }
+
+    pub fn request(&mut self, cache: &mut ResourceCache) -> crate::picture_textures::PictureCacheTextureHandle {
+        // The first band visited can be a new one, including after a jump
+        // where every old band was dropped. Refresh or replace the weak handle.
+        if let Some(handle) = &self.handle {
+            if !cache.picture_textures.request(handle) {
+                return handle.clone();
+            }
+        }
+        let handle = cache.picture_textures.get_or_allocate_tile(
+            self.size,
+            &mut cache.texture_cache.next_id,
+            &mut cache.texture_cache.pending_updates,
+        );
+        self.handle = Some(handle.clone());
+        handle
+    }
+}
+
 /// Represents a cache of tiles that make up a picture primitives.
 pub struct TileCacheInstance {
     // The current debug flags for the system.
@@ -858,6 +902,7 @@ pub struct TileCacheInstance {
     pub slice_flags: SliceFlags,
     /// The currently selected tile size to use for this cache
     pub current_tile_size: DeviceIntSize,
+    pub(crate) scroll_ring: Option<ScrollRing>,
     /// The list of sub-slices in this tile cache
     pub sub_slices: Vec<SubSlice>,
     /// The positioning node for this tile cache.
@@ -1057,6 +1102,7 @@ impl TileCacheInstance {
             shared_clip_node_id: params.shared_clip_node_id,
             tile_clip_node_id: params.tile_clip_node_id,
             current_tile_size: DeviceIntSize::zero(),
+            scroll_ring: None,
             frames_until_size_eval: 0,
             compare_cache: FastHashMap::default(),
             tile_size_override: None,
@@ -1567,52 +1613,6 @@ impl TileCacheInstance {
             external_native_surface.used_this_frame = false;
         }
 
-        // Only evaluate what tile size to use fairly infrequently, so that we don't end
-        // up constantly invalidating and reallocating tiles if the picture rect size is
-        // changing near a threshold value.
-        if self.frames_until_size_eval == 0 ||
-           self.tile_size_override != frame_context.config.tile_size_override {
-
-            // Work out what size tile is appropriate for this picture cache.
-            let desired_tile_size = match frame_context.config.tile_size_override {
-                Some(tile_size_override) => {
-                    tile_size_override
-                }
-                None => {
-                    if self.slice_flags.contains(SliceFlags::IS_SCROLLBAR) {
-                        if pic_rect.width() <= pic_rect.height() {
-                            TILE_SIZE_SCROLLBAR_VERTICAL
-                        } else {
-                            TILE_SIZE_SCROLLBAR_HORIZONTAL
-                        }
-                    } else {
-                        frame_state.resource_cache.picture_textures.default_tile_size()
-                    }
-                }
-            };
-
-            // If the desired tile size has changed, then invalidate and drop any
-            // existing tiles.
-            if desired_tile_size != self.current_tile_size {
-                for sub_slice in &mut self.sub_slices {
-                    // Destroy any native surfaces on the tiles that will be dropped due
-                    // to resizing.
-                    if let Some(native_surface) = sub_slice.native_surface.take() {
-                        frame_state.resource_cache.destroy_compositor_surface(native_surface.opaque);
-                        frame_state.resource_cache.destroy_compositor_surface(native_surface.alpha);
-                    }
-                    sub_slice.tiles.clear();
-                }
-                self.tile_rect = TileRect::zero();
-                self.current_tile_size = desired_tile_size;
-            }
-
-            // Reset counter until next evaluating the desired tile size. This is an
-            // arbitrary value.
-            self.frames_until_size_eval = 120;
-            self.tile_size_override = frame_context.config.tile_size_override;
-        }
-
         // Get the complete scale-offset from local space to device space
         let local_to_device = get_relative_scale_offset(
             self.spatial_node_index,
@@ -1633,6 +1633,79 @@ impl TileCacheInstance {
 
         // Use that compositor transform to calculate a relative local to surface
         let local_to_raster = local_to_device.then(&raster_to_device.inverse());
+
+        let ring_size = frame_context.config.circular_scroll_margin.and_then(|margin| {
+            use crate::spatial_node::SpatialNodeType;
+            if self.slice_flags.contains(SliceFlags::IS_SCROLLBAR)
+                || frame_context.config.tile_size_override.is_some()
+                || !matches!(frame_context.config.compositor_kind, CompositorKind::Draw { .. })
+                || raster_to_device.scale.x != 1.0 || raster_to_device.scale.y != 1.0
+                || local_to_raster.scale.x <= 0.0 || local_to_raster.scale.x != local_to_raster.scale.y {
+                return None;
+            }
+            let node = frame_context.spatial_tree.get_spatial_node(self.spatial_node_index);
+            let SpatialNodeType::ScrollFrame(scroll) = &node.node_type else { return None };
+            let screen = frame_context.global_screen_device_rect.size().ceil().to_i32();
+            // Avoid reserving a window-sized image for small nested scrollers.
+            if scroll.scrollable_size.height <= 0.0
+                || scroll.viewport_rect.width() < self.screen_rect_in_pic_space.width() * 0.5
+                || scroll.viewport_rect.height() < self.screen_rect_in_pic_space.height() * 0.5
+            {
+                return None;
+            }
+            ScrollRing::layout(screen, margin, frame_context.config.max_target_size)
+        });
+        let ring_changed = self.scroll_ring.as_ref().map(|ring| ring.size) != ring_size;
+
+        // Only evaluate what tile size to use fairly infrequently, so that we don't end
+        // up constantly invalidating and reallocating tiles if the picture rect size is
+        // changing near a threshold value.
+        if ring_changed || self.frames_until_size_eval == 0 ||
+           self.tile_size_override != frame_context.config.tile_size_override {
+
+            // Work out what size tile is appropriate for this picture cache.
+            let desired_tile_size = match (ring_size, frame_context.config.tile_size_override) {
+                (Some(size), _) => DeviceIntSize::new(size.width, ScrollRing::BAND),
+                (_, Some(tile_size_override)) => tile_size_override,
+                (None, None) => {
+                    if self.slice_flags.contains(SliceFlags::IS_SCROLLBAR) {
+                        if pic_rect.width() <= pic_rect.height() {
+                            TILE_SIZE_SCROLLBAR_VERTICAL
+                        } else {
+                            TILE_SIZE_SCROLLBAR_HORIZONTAL
+                        }
+                    } else {
+                        frame_state.resource_cache.picture_textures.default_tile_size()
+                    }
+                }
+            };
+
+            // If the desired tile size has changed, then invalidate and drop any
+            // existing tiles.
+            if ring_changed || desired_tile_size != self.current_tile_size {
+                self.scroll_ring = ring_size.map(|size| ScrollRing {
+                    size,
+                    handle: None,
+                    log: std::env::var_os("WR_CIRCULAR_SCROLL_LOG").is_some(),
+                });
+                for sub_slice in &mut self.sub_slices {
+                    // Destroy any native surfaces on the tiles that will be dropped due
+                    // to resizing.
+                    if let Some(native_surface) = sub_slice.native_surface.take() {
+                        frame_state.resource_cache.destroy_compositor_surface(native_surface.opaque);
+                        frame_state.resource_cache.destroy_compositor_surface(native_surface.alpha);
+                    }
+                    sub_slice.tiles.clear();
+                }
+                self.tile_rect = TileRect::zero();
+                self.current_tile_size = desired_tile_size;
+            }
+
+            // Reset counter until next evaluating the desired tile size. This is an
+            // arbitrary value.
+            self.frames_until_size_eval = 120;
+            self.tile_size_override = frame_context.config.tile_size_override;
+        }
 
         const EPSILON: f32 = 0.001;
         let compositor_translation_changed =
@@ -1699,8 +1772,11 @@ impl TileCacheInstance {
         // but have just recently gone off-screen. This means that we avoid re-drawing
         // tiles if the user is scrolling up and down small amounts, at the cost of
         // a bit of extra texture memory.
-        let desired_rect_in_pic_space = self.screen_rect_in_pic_space
-            .inflate(0.0, 1.0 * self.tile_size.height);
+        let padding = match (&self.scroll_ring, frame_context.config.circular_scroll_margin) {
+            (Some(_), Some(margin)) => margin as f32 / self.local_to_raster.scale.y,
+            _ => self.tile_size.height,
+        };
+        let desired_rect_in_pic_space = self.screen_rect_in_pic_space.inflate(0.0, padding);
 
         let needed_rect_in_pic_space = desired_rect_in_pic_space
             .intersection(&pic_rect)
@@ -1719,6 +1795,17 @@ impl TileCacheInstance {
             min: TileOffset::new(x0, y0),
             max: TileOffset::new(x1, y1),
         };
+
+        // The display port can be larger than the viewport under transforms.
+        // Never allow two live bands to address the same physical rows.
+        if self.scroll_ring.as_ref().is_some_and(|ring| y1 - y0 > ring.size.height / ScrollRing::BAND) {
+            self.scroll_ring = None;
+            for sub_slice in &mut self.sub_slices {
+                sub_slice.tiles.clear();
+            }
+            self.tile_rect = TileRect::zero();
+            self.frames_until_size_eval = 0;
+        }
 
         // Rebuild the tile grid if the picture cache rect has changed.
         if new_tile_rect != self.tile_rect {

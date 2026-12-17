@@ -1,0 +1,14 @@
+root:
+  items:
+    - type: rect
+      bounds: [0, 0, 800, 600]
+      color: green
+    - type: rect
+      bounds: [55, 80, 640, 350]
+      color: blue
+    - type: rect
+      bounds: [100, 416, 250, 96]
+      color: red
+    - type: rect
+      bounds: [0, 0, 800, 31]
+      color: black
