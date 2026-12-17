@@ -967,11 +967,24 @@ impl wr::GpuBackend for RenderDevice {
             Ok(())
         });
     }
+    fn trim_upload_buffers(&mut self) {
+        // Replay entries retain instance pages and sampled images. Submitted
+        // commands keep their own references until the GPU finishes.
+        self.replay = Replay::default();
+        self.instance_pool = InstancePool::default();
+        self.texture_uploads.pool = InstancePool {
+            max_bytes: self.texture_uploads.pool.max_bytes,
+            ..InstancePool::default()
+        };
+        self.copy_scratch = None;
+    }
     fn echo_driver_messages(&self) {}
     fn report_memory(&self) -> MemoryReport {
         MemoryReport {
             depth_target_textures: self.textures.depth_bytes(),
-            texture_upload_pbos: self.uploads.bytes(),
+            vertex_data_textures: self.instance_pool.retained_bytes as usize,
+            texture_upload_pbos: self.uploads.bytes() + self.texture_uploads.pool.retained_bytes as usize,
+            swap_chain: self.surface.as_ref().map_or(0, |surface| surface.swap_chain_bytes()),
             ..MemoryReport::default()
         }
     }

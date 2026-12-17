@@ -187,6 +187,24 @@ fn render_display_list(enable_shared_instance_buffer: bool, shader_warmup: bool)
             assert_eq!(redrawn.vertex_data_uploads, 1);
             assert!(!renderer.gpu_buffer_last_data_f.is_empty());
             assert_eq!(pixels, capture(&mut renderer, size));
+
+            // Drop retained pages and tables. The next epoch must upload
+            // even the unchanged tables again and still draw the correct pixels.
+            assert!(renderer.vertex_data.gpu_size_in_bytes() > 0);
+            renderer.pending_result_msg = Some(ResultMsg::UpdateResources {
+                resource_updates: crate::internal_types::ResourceUpdateList {
+                    native_surface_updates: Vec::new(),
+                    texture_updates: crate::internal_types::TextureUpdateList::new(),
+                },
+                memory_pressure: true,
+                discard_active_documents: false,
+                trim_upload_buffers: false,
+            });
+            renderer.update();
+            assert_eq!(renderer.vertex_data.gpu_size_in_bytes(), 0);
+            let report = renderer.device.report_memory();
+            assert_eq!(report.vertex_data_textures, 0);
+            assert_eq!(report.texture_upload_pbos, 0);
         }
         for (index, pixel) in pixels.chunks_exact(4).enumerate() {
             if (8..24).contains(&(index % 32)) && (8..24).contains(&(index / 32)) {

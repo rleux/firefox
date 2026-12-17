@@ -154,7 +154,11 @@ pub(super) fn open(options: &Options) -> Result<Opened, String> {
     }
     let mut desc = core::device::DeviceDescriptor {
         label: Some("WebRender Vulkan".into()),
-        memory_hints: wgt::MemoryHints::MemoryUsage,
+        // Long-lived small tables share the allocator with short-lived render
+        // targets. Bound how much memory a single surviving table can pin.
+        memory_hints: wgt::MemoryHints::Manual {
+            suballocated_device_memory_block_size: (8 << 20)..(16 << 20),
+        },
         required_features: adapter.features()
             & (wgt::Features::DUAL_SOURCE_BLENDING
                 | wgt::Features::FLOAT32_FILTERABLE

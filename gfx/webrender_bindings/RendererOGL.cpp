@@ -681,6 +681,10 @@ RenderTextureHost* RendererOGL::GetRenderTexture(
 
 void RendererOGL::AccumulateMemoryReport(MemoryReport* aReport) {
   wr_renderer_accumulate_memory_report(GetRenderer(), aReport, swgl());
+  if (mCompositor->UsesBackendPresentation()) {
+    // WebRender reports its own swapchain, including the actual image count.
+    return;
+  }
 
   LayoutDeviceIntSize size = mCompositor->GetBufferSize();
 

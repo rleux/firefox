@@ -570,6 +570,8 @@ pub trait GpuBackend {
         self.end_frame();
     }
     fn flush_external_images(&mut self) {}
+    /// Discard cached pages after the resource cleanup frame has been submitted.
+    fn trim_upload_buffers(&mut self) {}
     #[cfg(all(feature = "vulkan", target_os = "linux"))]
     fn wgpu_external_textures(&self) -> Option<Rc<wgpu::ExternalTextureRegistry>> {
         None

@@ -1164,11 +1164,15 @@ impl Renderer {
                     self.update_native_surfaces();
 
                     // The device asserts if textures are deleted outside a frame.
-                    if memory_pressure || trim_upload_buffers {
+                    let trim = memory_pressure || trim_upload_buffers;
+                    if trim {
                         self.trim_upload_buffers();
                     }
 
                     self.device.end_frame();
+                    if trim {
+                        self.device.trim_upload_buffers();
+                    }
                 }
                 ResultMsg::AppendNotificationRequests(mut notifications) => {
                     // We need to know specifically if there are any pending
@@ -1501,6 +1505,12 @@ impl Renderer {
     }
 
     fn trim_upload_buffers(&mut self) {
+        if self.is_vulkan {
+            // Release the table textures and invalidate the retained upload
+            // contents together. The next frame repopulates only what it uses.
+            self.vertex_data.deinit(&mut self.device);
+            self.vertex_data = vertex::VertexDataRing::new(true);
+        }
         self.texture_upload_buffer_pool.on_memory_pressure(&mut self.device);
         self.staging_texture_pool.delete_textures(&mut self.device);
         if let Some(texture) = self.gpu_buffer_texture_f.take() {

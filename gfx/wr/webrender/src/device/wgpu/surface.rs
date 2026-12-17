@@ -254,6 +254,31 @@ impl Surface {
         self.outcome = None;
         self.buffer_age = 0;
     }
+    fn native_image_count(&self) -> Option<u32> {
+        let surface = self.window.as_ref()?.raw.raw(wgt::Backend::Vulkan)?;
+        let swapchain = surface.as_any().downcast_ref::<wgpu_hal::vulkan::Surface>()?
+            .raw_native_swapchain()?;
+        // Only memory reports need the count. The renderer owns the surface
+        // and cannot reconfigure it during this call. No image array is needed.
+        let hal = unsafe { self.owner.device.clone().as_hal::<wgpu_hal::api::Vulkan>() }?;
+        let raw = hal.raw_device();
+        let khr = ash::khr::swapchain::Device::new(hal.shared_instance().raw_instance(), raw);
+        let mut count = 0;
+        let result = unsafe {
+            (khr.fp().get_swapchain_images_khr)(
+                raw.handle(), swapchain, &mut count, std::ptr::null_mut(),
+            )
+        };
+        (result == ash::vk::Result::SUCCESS).then_some(count)
+    }
+
+    pub fn swap_chain_bytes(&self) -> usize {
+        let Some(config) = &self.config else { return 0 };
+        let images = self.native_image_count().unwrap_or(config.desired_maximum_frame_latency + 1);
+        // configuration() only selects RGBA8 or BGRA8.
+        config.width as usize * config.height as usize * 4 * images as usize
+    }
+
     pub fn uses_buffer_age(&self) -> bool {
         self.window
             .as_ref()
