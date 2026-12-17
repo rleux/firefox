@@ -268,6 +268,7 @@ fn vulkan_renderer_foreign_gl_reuses_only_after_complete() {
                 receipt.borrow().as_ref().unwrap().status(),
                 ExternalReleaseStatus::Abandoned
             );
+            assert!(!receipt.borrow().as_ref().unwrap().is_complete());
             reply_foreign(&socket, b"ABANDONED");
             eprintln!("WR_GL_ABANDONED PASS failure={failure} no producer reuse");
             break;
@@ -376,12 +377,8 @@ fn vulkan_renderer_foreign_gl_reuses_only_after_complete() {
             eprintln!("WR_GL_CAPTURE PASS cycle={cycle} pixels=612 source=RESOURCE formats=RGBA8,BGRA8 views=normal,opaque");
         }
         let returned = receipt.borrow().as_ref().unwrap().clone();
-        loop {
-            match returned.status() {
-                ExternalReleaseStatus::Complete => break,
-                ExternalReleaseStatus::Abandoned => panic!("healthy GL ownership return abandoned"),
-                _ => {}
-            }
+        // Only a registry poll may publish completion on this path.
+        while !returned.is_complete() {
             assert!(
                 Instant::now() < deadline,
                 "GL return remained pending cycle={}",
@@ -391,6 +388,7 @@ fn vulkan_renderer_foreign_gl_reuses_only_after_complete() {
             renderer.gpu_submission_status(true).unwrap();
             std::thread::yield_now();
         }
+        assert_eq!(returned.status(), ExternalReleaseStatus::Complete);
         reply_foreign(&socket, b"RETURN_COMPLETE");
         eprintln!("WR_GL_RETURN_COMPLETE PASS cycle={cycle} receipt=Complete FOREIGN/core done");
     }

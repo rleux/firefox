@@ -49,6 +49,7 @@ class VulkanImageRelease {
   VulkanImageRelease(WrVulkanRelease* aReceipt, uint64_t aValue)
       : mReceipt(aReceipt), mValue(aValue) {}
   uint64_t GetValue() const { return mValue; }
+  bool IsComplete() const { return wr_vulkan_release_is_complete(mReceipt.get()); }
   WrVulkanReleaseStatus GetStatus() const {
     return wr_vulkan_release_status(mReceipt.get());
   }

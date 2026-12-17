@@ -271,6 +271,11 @@ bool RenderCompositorVulkan::ReadbackNativeImage(RenderTextureHost* aHost,
 
 WrExternalImage RenderCompositorVulkan::LockExternalImage(
     RenderTextureHost* aHost, uint8_t aChannel) {
+  // RenderDevice::begin_frame has polled the registry. Release old hosts
+  // before importing new publications so their wrappers can be reused.
+  if (!mReadingNativeSnapshot && mExternalImages) {
+    RenderThread::Get()->NativeImages().ConsumeCompleted();
+  }
   auto image = aHost->LockVulkan(aChannel, mExternalImages.get());
   if (image.image_type == WrExternalImageType::Pending) {
     RenderThread::Get()->NativeImages().RetrySoon();
@@ -294,7 +299,8 @@ void RenderCompositorVulkan::UnlockExternalImage(RenderTextureHost* aHost) {
         [host = RefPtr<RenderTextureHost>(aHost)](
             uint64_t value, WrVulkanReleaseStatus status) {
           host->NotifyVulkanRelease(value, status);
-        });
+        },
+        !mReadingNativeSnapshot && aHost->AsRenderLinuxTextureHost());
   }
 }
 void RenderCompositorVulkan::AfterRender(bool) {
@@ -384,8 +390,8 @@ void RenderCompositorVulkan::ScheduleCompletionPoll(bool aAfterNativePoll) {
     return;
   }
 
-  // A shared poll can run before the submission completes. Keep the
-  // original 16 ms fallback budget even if no more frames arrive.
+  // Allow a short retry after an incomplete native retirement poll.
+  // Frames without shared retirement keep their own 16 ms deadline.
   constexpr uint32_t kFrameDelayMs = 16;
   const auto delay = aAfterNativePoll
                          ? kFrameDelayMs - VulkanImageRetirement::kReleaseDelayMs

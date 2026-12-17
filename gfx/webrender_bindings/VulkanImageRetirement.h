@@ -19,7 +19,8 @@ class VulkanImageRetirement final {
  public:
   static constexpr uint32_t kReleaseDelayMs = 12;
   using Callback = std::function<void(uint64_t, WrVulkanReleaseStatus)>;
-  void Add(VulkanImageRelease&&, Callback&&);
+  void Add(VulkanImageRelease&&, Callback&&, bool aFrameDriven = false);
+  void ConsumeCompleted();
   void Defer(std::function<void()>&&);
   bool TrySharePoll(RenderCompositorVulkan* aCompositor);
   void Schedule();
@@ -29,6 +30,8 @@ class VulkanImageRetirement final {
   void FinishShutdown();
 
  private:
+  // Bound the last return when animation stops or the window disappears.
+  static constexpr uint32_t kIdleReleaseMs = 48;
   void Arm(uint32_t aDelayMs);
   struct Entry {
     VulkanImageRelease mRelease;

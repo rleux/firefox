@@ -9,14 +9,25 @@
 
 namespace mozilla::wr {
 void VulkanImageRetirement::Add(VulkanImageRelease&& aRelease,
-                                Callback&& aNotify) {
+                                Callback&& aNotify, bool aFrameDriven) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   mShuttingDown |= RenderThread::Get()->HasShutdown();
   mPending.push_back({std::move(aRelease), std::move(aNotify)});
   mSharedPolls = 0;
-  // Give submitted work time to finish. A pending acquire requests an earlier retry.
-  Arm(kReleaseDelayMs);
+  Arm(aFrameDriven ? kIdleReleaseMs : kReleaseDelayMs);
 }
+
+void VulkanImageRetirement::ConsumeCompleted() {
+  MOZ_ASSERT(RenderThread::IsInRenderThread());
+  // Keep the existing deadline across frames. Stop() would orphan the
+  // delayed task and force another wakeup to schedule its replacement.
+  while (!mPending.empty() && mPending.front().mRelease.IsComplete()) {
+    auto entry = std::move(mPending.front());
+    mPending.pop_front();
+    entry.mNotify(entry.mRelease.GetValue(), WrVulkanReleaseStatus::Complete);
+  }
+}
+
 void VulkanImageRetirement::Defer(std::function<void()>&& aCallback) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
   mShuttingDown |= RenderThread::Get()->HasShutdown();
@@ -39,7 +50,7 @@ void VulkanImageRetirement::Arm(uint32_t aDelayMs) {
 }
 bool VulkanImageRetirement::TrySharePoll(RenderCompositorVulkan* aCompositor) {
   MOZ_ASSERT(RenderThread::IsInRenderThread());
-  if (!mTimer.IsRunning() || mPending.empty() || mPollDelayMs > kReleaseDelayMs) {
+  if (!mTimer.IsRunning() || mPending.empty() || mPollDelayMs > kIdleReleaseMs) {
     return false;
   }
   mFramePolls.insertBack(aCompositor);
@@ -56,7 +67,11 @@ void VulkanImageRetirement::Schedule() {
   } else if (mTimer.IsRunning()) {
     return;
   }
-  Arm(mPending.empty() || !mCallbacks.empty() ? 2 : kReleaseDelayMs);
+  if (mPending.empty() || !mCallbacks.empty()) {
+    RetrySoon();
+  } else if (!mTimer.IsRunning()) {
+    Arm(kReleaseDelayMs);
+  }
 }
 void VulkanImageRetirement::Poll() {
   MOZ_ASSERT(RenderThread::IsInRenderThread());

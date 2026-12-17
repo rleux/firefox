@@ -542,6 +542,15 @@ pub extern "C" fn wr_vulkan_release_value(receipt: Option<&WrVulkanRelease>) -> 
     0
 }
 #[no_mangle]
+pub extern "C" fn wr_vulkan_release_is_complete(receipt: Option<&WrVulkanRelease>) -> bool {
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    if let Some(receipt) = receipt {
+        return receipt.receipt.is_complete();
+    }
+    let _ = receipt;
+    false
+}
+#[no_mangle]
 pub extern "C" fn wr_vulkan_release_status(receipt: Option<&WrVulkanRelease>) -> WrVulkanReleaseStatus {
     #[cfg(all(feature = "vulkan", target_os = "linux"))]
     if let Some(receipt) = receipt {
