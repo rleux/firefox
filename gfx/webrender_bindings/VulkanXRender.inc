@@ -34,6 +34,13 @@ struct CanvasPicture {
   unsigned age = 0;
 };
 
+struct CanvasRead {
+  RefPtr<mozilla::wr::RenderTextureHost> host;
+  DMABufSurface* surface;
+  int fd;
+  Picture transient;
+};
+
 struct WrXRender {
   Display* display;
   Window window;
@@ -43,7 +50,7 @@ struct WrXRender {
   ImportPixmap import;
   void* library;
   AutoTArray<CanvasPicture, 8> pictures{};
-  AutoTArray<RefPtr<DMABufSurface>, 4> readers{};
+  AutoTArray<CanvasRead, 4> readers{};
   bool drained = false;
 };
 }
@@ -113,10 +120,21 @@ extern "C" bool wr_xr_window(WrXRender* a, void* display, uint64_t window) {
 
 extern "C" void wr_xr_cancel(WrXRender* a) {
 #if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
-  for (auto& surface : a->readers) {
-    surface->UnlockForeignRGB();
+  for (auto& reader : a->readers) {
+    if (reader.surface) {
+      reader.surface->UnlockForeignRGB();
+    } else {
+      XRenderFreePicture(a->display, reader.transient);
+    }
   }
   a->readers.Clear();
+  // Age zero pins pictures for the current plan. A rejected mixed frame
+  // must not pin its WebGL pictures through subsequent fallback frames.
+  for (auto& entry : a->pictures) {
+    if (!entry.age) {
+      entry.age = 1;
+    }
+  }
 #endif
 }
 
@@ -179,7 +197,7 @@ static Picture ImportPicture(WrXRender* a, int fd, uint32_t size, uint16_t w,
 
 static Picture CanvasSource(WrXRender* a, int fd, uint32_t w, uint32_t h,
                             uint32_t pitch, int32_t dw, int32_t dh,
-                            bool opaque, bool flip) {
+                            bool opaque, bool flip, bool reusable) {
   struct stat st;
   if (!w || !h || w > INT16_MAX || h > INT16_MAX || pitch > UINT16_MAX ||
       pitch < w * 4 || pitch % 4 || dw <= 0 || dh <= 0 ||
@@ -187,16 +205,18 @@ static Picture CanvasSource(WrXRender* a, int fd, uint32_t w, uint32_t h,
       st.st_size < int64_t(pitch) * h || st.st_size > UINT32_MAX) {
     return 0;
   }
-  for (auto& entry : a->pictures) {
-    if (entry.inode == st.st_ino && entry.dev == st.st_dev &&
-        entry.width == w && entry.height == h && entry.pitch == pitch &&
-        entry.dstWidth == dw && entry.dstHeight == dh &&
-        entry.opaque == opaque && entry.flip == flip) {
-      entry.age = 0;
-      return entry.picture;
+  if (reusable) {
+    for (auto& entry : a->pictures) {
+      if (entry.inode == st.st_ino && entry.dev == st.st_dev &&
+          entry.width == w && entry.height == h && entry.pitch == pitch &&
+          entry.dstWidth == dw && entry.dstHeight == dh &&
+          entry.opaque == opaque && entry.flip == flip) {
+        entry.age = 0;
+        return entry.picture;
+      }
     }
   }
-  if (a->pictures.Length() == 8) {
+  if (reusable && a->pictures.Length() == 8) {
     auto* oldest = std::max_element(a->pictures.Elements(),
         a->pictures.Elements() + a->pictures.Length(),
         [](const auto& x, const auto& y) { return x.age < y.age; });
@@ -206,9 +226,12 @@ static Picture CanvasSource(WrXRender* a, int fd, uint32_t w, uint32_t h,
     XRenderFreePicture(a->display, oldest->picture);
     a->pictures.RemoveElementAt(oldest - a->pictures.Elements());
   }
-  mozilla::UniqueFileHandle pin(dup(fd));
-  if (!pin) {
-    return 0;
+  mozilla::UniqueFileHandle pin;
+  if (reusable) {
+    pin.reset(dup(fd));
+    if (!pin) {
+      return 0;
+    }
   }
   Picture pic = ImportPicture(a, fd, st.st_size, w, h, pitch, opaque, RepeatPad);
   if (!pic) {
@@ -225,8 +248,10 @@ static Picture CanvasSource(WrXRender* a, int fd, uint32_t w, uint32_t h,
       XRenderSetPictureFilter(a->display, pic, FilterBilinear, nullptr, 0);
     }
   }
-  a->pictures.AppendElement(CanvasPicture{std::move(pin), st.st_dev, st.st_ino,
-      w, h, pitch, dw, dh, opaque, flip, pic});
+  if (reusable) {
+    a->pictures.AppendElement(CanvasPicture{std::move(pin), st.st_dev, st.st_ino,
+        w, h, pitch, dw, dh, opaque, flip, pic});
+  }
   return pic;
 }
 #endif
@@ -242,7 +267,18 @@ extern "C" uint64_t wr_xr_canvas(WrXRender* a, uint64_t id, uint8_t channel,
   }
   auto* linuxHost = host->AsRenderLinuxTextureHost();
   if (!linuxHost) {
-    return 0;
+    // WebGPU exports a new immutable allocation per publication. Avoid
+    // pinning a cache full of these one-shot images after X has read them.
+    const auto* image = host->XRenderCanvas();
+    if (!image) {
+      return 0;
+    }
+    Picture pic = CanvasSource(a, image->fd, image->width, image->height,
+                               image->stride, dw, dh, channel == 1, flip, false);
+    if (pic) {
+      a->readers.AppendElement(CanvasRead{host, nullptr, image->fd, pic});
+    }
+    return pic;
   }
   auto* surface = linuxHost->GetSurface()->GetAsDMABufSurface();
   auto* desc = surface ? surface->GetForeignRGBDescriptor() : nullptr;
@@ -257,9 +293,9 @@ extern "C" uint64_t wr_xr_canvas(WrXRender* a, uint64_t id, uint8_t channel,
   }
   auto pic = CanvasSource(a, desc->fds()[0]->GetHandle(), desc->width()[0],
                           desc->height()[0], desc->strides()[0], dw, dh,
-                          channel == 1, flip);
+                          channel == 1, flip, true);
   if (pic) {
-    a->readers.AppendElement(surface);
+    a->readers.AppendElement(CanvasRead{host, surface, desc->fds()[0]->GetHandle(), 0});
     rollback.release();
   }
   return pic;
@@ -305,7 +341,7 @@ struct WrXRenderOp {
   uint16_t color[4];
   uint32_t over;
 };
-extern "C" void wr_xr_draw(WrXRender* a, const WrXRenderOp* ops, size_t count) {
+extern "C" bool wr_xr_draw(WrXRender* a, const WrXRenderOp* ops, size_t count) {
 #if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
   for (size_t i = 0; i < count; ++i) {
     const auto& op = ops[i];
@@ -329,22 +365,31 @@ extern "C" void wr_xr_draw(WrXRender* a, const WrXRenderOp* ops, size_t count) {
   });
   if (a->readers.IsEmpty()) {
     XFlush(a->display);
-    return;
+    return true;
   }
   // XFlush only sends requests. Keep each producer locked until X has
   // submitted the reads and the reservation fences have retired.
   a->drained = wr_xr_drain(a);
-  for (auto& surface : a->readers) {
-    int fd = surface->GetForeignRGBDescriptor()->fds()[0]->GetHandle();
-    pollfd pfd{fd, POLLOUT, 0};
+  bool ok = a->drained;
+  for (auto& reader : a->readers) {
+    pollfd pfd{reader.fd, POLLOUT, 0};
     int result = -1;
     if (a->drained) {
       do {
         result = poll(&pfd, 1, 2000);
       } while (result < 0 && errno == EINTR);
     }
-    surface->UnlockForeignRGB(result != 1 || pfd.revents != POLLOUT);
+    bool retired = result == 1 && pfd.revents == POLLOUT;
+    ok &= retired;
+    if (reader.surface) {
+      reader.surface->UnlockForeignRGB(!retired);
+    } else {
+      XRenderFreePicture(a->display, reader.transient);
+    }
   }
   a->readers.Clear();
+  return ok;
+#else
+  return false;
 #endif
 }

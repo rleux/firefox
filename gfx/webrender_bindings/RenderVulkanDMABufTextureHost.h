@@ -24,7 +24,9 @@ class RenderVulkanDMABufTextureHost final : public RenderTextureHost {
   static already_AddRefed<RenderVulkanDMABufTextureHost> Create(
       const WrVulkanDmaBufDescriptor& aImage,
       const WrVulkanTimelineDescriptor& aReady, uint64_t aReadyValue,
-      ReturnCallback&& aReturn, uint64_t aPublicationId = 0);
+      ReturnCallback&& aReturn, uint64_t aPublicationId = 0,
+      std::function<bool()>&& aXRenderReady = {});
+  const WrVulkanDmaBufDescriptor* XRenderCanvas() const override;
 
   // Channels 0 and 1 sample the original alpha and constant-one alpha.
   WrExternalImage LockVulkan(uint8_t aChannelIndex,
@@ -74,6 +76,7 @@ class RenderVulkanDMABufTextureHost final : public RenderTextureHost {
   const size_t mBytes;
   const uint64_t mPublicationId;
   ReturnCallback mReturn;
+  std::function<bool()> mXRenderReady;
   VulkanImageReturn mReturnInfo;
   ExternalTextureHandle mHandle{};
   ExternalTextureHandle mOpaqueHandle{};

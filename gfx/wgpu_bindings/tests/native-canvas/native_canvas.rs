@@ -28,6 +28,7 @@ mod server {
     pub struct Global {
         pub global: wgpu_core_remote::global::Global,
         pub shared: Option<Arc<wgpu_shared::NativeContext>>,
+        pub xrender: bool,
         pub shared_targets: Mutex<HashMap<id::TextureId, canvas::SharedTarget>>,
         pub shared_pending: Mutex<Vec<std::sync::Weak<wgpu_shared::canvas::CanvasPublication>>>,
     }
@@ -143,6 +144,8 @@ fn exercise_canvas_publications(require_direct: bool) {
     let global = server::Global {
         global: wgpu_core_remote::global::Global::from_instance(instance),
         shared: require_direct.then(|| context.clone()),
+        // Exercise the non-shared export cases with the presenter enabled.
+        xrender: true,
         shared_targets: Mutex::new(HashMap::new()),
         shared_pending: Mutex::new(Vec::new()),
     };
@@ -177,6 +180,7 @@ fn exercise_canvas_publications(require_direct: bool) {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgt::TextureDimension::D2,
+                texture_binding_view_dimension: None,
                 format,
                 usage: wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::COPY_SRC,
                 view_formats: vec![],
@@ -287,6 +291,12 @@ fn exercise_canvas_publications(require_direct: bool) {
         ),
         (
             false,
+            wgt::TextureFormat::Bgra8Unorm,
+            Some(wgt::Color::RED),
+            [255, 0, 0, 255],
+        ),
+        (
+            false,
             wgt::TextureFormat::Rgba8Unorm,
             Some(wgt::Color::GREEN),
             [0, 255, 0, 255],
@@ -306,6 +316,7 @@ fn exercise_canvas_publications(require_direct: bool) {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgt::TextureDimension::D2,
+            texture_binding_view_dimension: None,
             format,
             usage: wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::COPY_SRC,
             view_formats: vec![],
@@ -414,7 +425,13 @@ fn exercise_canvas_publications(require_direct: bool) {
                 .import_dma_buf(BorrowedFd::borrow_raw(info.memory_fd), descriptor(&info))
         }
         .unwrap();
-        let image = registry.import(allocation).unwrap();
+        let image = if info.xrender {
+            assert!(info.bgra && info.modifier == 0);
+            registry.import_canvas(allocation)
+        } else {
+            registry.import(allocation)
+        }
+        .unwrap();
         let fd = unsafe { BorrowedFd::borrow_raw(info.ready_fd) }
             .try_clone_to_owned()
             .unwrap();
@@ -428,6 +445,7 @@ fn exercise_canvas_publications(require_direct: bool) {
             assert!(Instant::now() < deadline, "Consumer acquisition timed out");
             std::thread::yield_now();
         }
+        assert!(unsafe { canvas::wgpu_canvas_xrender_ready(&*lease) });
         let mut pixels = vec![0; 64];
         registry.readback(&image, &mut pixels).unwrap();
         if info.bgra {
@@ -445,7 +463,7 @@ fn exercise_canvas_publications(require_direct: bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             registry.poll().unwrap();
-            // EXTERNAL returns a submitted timeline point; Complete is FOREIGN-only.
+            // Vulkan producers retain timeline returns with either queue family.
             assert_eq!(
                 receipt.status(),
                 ExternalReleaseStatus::Submitted(receipt.value())
@@ -469,8 +487,8 @@ fn exercise_canvas_publications(require_direct: bool) {
         }
         global.texture_remove(texture_id);
         println!(
-            "PASS direct={direct} format={format:?} rgba={expected:?} ready={}",
-            info.ready_value
+            "PASS direct={direct} format={format:?} rgba={expected:?} ready={} xrender={}",
+            info.ready_value, info.xrender
         );
     }
     assert_eq!(

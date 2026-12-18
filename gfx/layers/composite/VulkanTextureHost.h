@@ -20,7 +20,8 @@ class VulkanTextureHost final : public TextureHost {
   // thread; rejection leaves ownership with the caller and does not call it.
   static already_AddRefed<VulkanTextureHost> Create(
       TextureFlags aFlags, const VulkanImagePublication& aPublication,
-      std::function<void(VulkanImageReturnMessage&&)>&& aReturn);
+      std::function<void(VulkanImageReturnMessage&&)>&& aReturn,
+      std::function<bool()>&& aXRenderReady);
 
   static already_AddRefed<VulkanTextureHost> CreateShared(
       TextureFlags, std::shared_ptr<void>, uint64_t aOwner,

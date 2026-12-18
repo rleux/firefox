@@ -212,7 +212,8 @@ void RemoteTextureOwnerClient::PushTexture(
 bool RemoteTextureOwnerClient::PushVulkanTexture(
     const RemoteTextureId aTextureId, const RemoteTextureOwnerId aOwnerId,
     const VulkanImagePublication& aPublication,
-    std::function<void(VulkanImageReturnMessage&&)>&& aReturn, bool aOpaque) {
+    std::function<void(VulkanImageReturnMessage&&)>&& aReturn, bool aOpaque,
+    std::function<bool()>&& aXRenderReady) {
   if (!IsRegistered(aOwnerId) ||
       aPublication.publicationId() != aTextureId.mId) {
     return false;
@@ -220,7 +221,7 @@ bool RemoteTextureOwnerClient::PushVulkanTexture(
   RefPtr<TextureHost> host = VulkanTextureHost::Create(
       TextureFlags::REMOTE_TEXTURE | TextureFlags::DEALLOCATE_CLIENT |
           (aOpaque ? TextureFlags::IS_OPAQUE : TextureFlags::NO_FLAGS),
-      aPublication, std::move(aReturn));
+      aPublication, std::move(aReturn), std::move(aXRenderReady));
   if (!host) {
     return false;
   }

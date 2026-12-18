@@ -17,9 +17,11 @@ namespace mozilla::layers {
 
 already_AddRefed<VulkanTextureHost> VulkanTextureHost::Create(
     TextureFlags aFlags, const VulkanImagePublication& aPublication,
-    std::function<void(VulkanImageReturnMessage&&)>&& aReturn) {
+    std::function<void(VulkanImageReturnMessage&&)>&& aReturn,
+    std::function<bool()>&& aXRenderReady) {
   RefPtr<wr::RenderTextureHost> texture =
-      wr::CreateVulkanImageHost(aPublication, std::move(aReturn));
+      wr::CreateVulkanImageHost(aPublication, std::move(aReturn),
+                                std::move(aXRenderReady));
   if (!texture) {
     return nullptr;
   }

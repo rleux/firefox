@@ -20,7 +20,8 @@ RenderVulkanDMABufTextureHost::Create(const WrVulkanDmaBufDescriptor& aImage,
                                       const WrVulkanTimelineDescriptor& aReady,
                                       uint64_t aReadyValue,
                                       ReturnCallback&& aReturn,
-                                      uint64_t aPublicationId) {
+                                      uint64_t aPublicationId,
+                                      std::function<bool()>&& aXRenderReady) {
   auto bytes = CheckedInt<size_t>(aImage.width) * aImage.height * 4;
   if (!aReturn || !aReadyValue || !aImage.width || !aImage.height ||
       aImage.width > INT32_MAX || aImage.height > INT32_MAX || !aImage.stride ||
@@ -42,7 +43,20 @@ RenderVulkanDMABufTextureHost::Create(const WrVulkanDmaBufDescriptor& aImage,
       new RenderVulkanDMABufTextureHost(
           aImage, aReady, aReadyValue, bytes.value(), std::move(image),
           std::move(ready), std::move(aReturn), aPublicationId);
+  host->mXRenderReady = std::move(aXRenderReady);
   return host.forget();
+}
+
+const WrVulkanDmaBufDescriptor*
+RenderVulkanDMABufTextureHost::XRenderCanvas() const {
+  // Once Vulkan imports this publication, keep all accesses on its timeline,
+  // including later draws after a readback or a change in composition.
+  if (!mXRenderReady || mImage || mFailed || !mReturn || mLocks ||
+      mDescriptor.modifier || mDescriptor.offset || mDescriptor.stride > UINT16_MAX ||
+      mDescriptor.format != ImageFormat::BGRA8 || !mXRenderReady()) {
+    return nullptr;
+  }
+  return &mDescriptor;
 }
 
 RenderVulkanDMABufTextureHost::RenderVulkanDMABufTextureHost(

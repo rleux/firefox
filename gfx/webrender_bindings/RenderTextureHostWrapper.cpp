@@ -67,6 +67,10 @@ wr::WrExternalImage RenderTextureHostWrapper::LockVulkan(
                       : InvalidToWrExternalImage();
 }
 
+const WrVulkanDmaBufDescriptor* RenderTextureHostWrapper::XRenderCanvas() const {
+  return mTextureHost ? mTextureHost->XRenderCanvas() : nullptr;
+}
+
 uint64_t RenderTextureHostWrapper::VulkanPublicationId() const {
   return mTextureHost ? mTextureHost->VulkanPublicationId() : 0;
 }

@@ -17,9 +17,18 @@ use std::{
     sync::Arc,
 };
 
+// X11-readable WebGPU exports use FOREIGN ownership like WebGL, but
+// preserve the Vulkan producer's timeline and submitted-return protocol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Producer {
+    Vulkan,
+    WebGL,
+    XRenderCanvas,
+}
+
 pub struct NativeImage {
     allocation: Arc<DmaBufImage>,
-    family: u32,
+    producer: Producer,
     access: RefCell<NativeAccess>,
     raw: OnceCell<Arc<core::resource::Texture>>,
     normal: OnceCell<Arc<Image>>,
@@ -457,10 +466,17 @@ impl ExternalTextureRegistry {
         self.frame_active.set(false);
     }
     pub fn import(&self, allocation: Arc<DmaBufImage>) -> Result<Rc<NativeImage>, String> {
-        self.import_with_family(allocation, vk::QUEUE_FAMILY_EXTERNAL)
+        self.import_from(allocation, Producer::Vulkan)
+    }
+    pub fn import_canvas(&self, allocation: Arc<DmaBufImage>) -> Result<Rc<NativeImage>, String> {
+        if !self.owner.raw_device().enabled_device_extensions()
+            .contains(&ash::ext::queue_family_foreign::NAME) {
+            return Err("Missing foreign ownership support for canvas".into());
+        }
+        self.import_from(allocation, Producer::XRenderCanvas)
     }
     pub fn import_foreign(&self, allocation: Arc<DmaBufImage>) -> Result<Rc<NativeImage>, String> {
-        self.import_with_family(allocation, vk::QUEUE_FAMILY_FOREIGN_EXT)
+        self.import_from(allocation, Producer::WebGL)
     }
     /// The caller holds the producer's publication lock for the current generation.
     /// The same initialization and synchronization requirements as import_foreign_rgb apply.
@@ -520,17 +536,17 @@ impl ExternalTextureRegistry {
         Ok(image)
     }
 
-    fn import_with_family(
+    fn import_from(
         &self,
         allocation: Arc<DmaBufImage>,
-        family: u32,
+        producer: Producer,
     ) -> Result<Rc<NativeImage>, String> {
         if !Arc::ptr_eq(&self.owner, &allocation.owner) {
             return Err("Native allocation belongs to another device".into());
         }
         Ok(Rc::new(NativeImage {
             allocation,
-            family,
+            producer,
             access: RefCell::new(unsafe { NativeAccess::initialized_publication() }),
             raw: OnceCell::new(),
             normal: OnceCell::new(),
@@ -716,7 +732,8 @@ impl ExternalTextureRegistry {
         }
         view.image.image(view.opaque)
     }
-    /// Ready covers fully initialized producer pixels and GENERAL/EXTERNAL release.
+    /// Ready covers fully initialized producer pixels and GENERAL release
+    /// to the queue family selected when importing the publication.
     /// The producer and all aliases wait for the returned timeline before reuse.
     pub unsafe fn acquire(
         &self,
@@ -728,8 +745,8 @@ impl ExternalTextureRegistry {
             return Err("Native renderer is retired".into());
         }
         self.poll()?;
-        if image.family != vk::QUEUE_FAMILY_EXTERNAL {
-            return Err("Expected Vulkan EXTERNAL image".into());
+        if image.producer == Producer::WebGL {
+            return Err("Expected a Vulkan timeline publication".into());
         }
         if !Arc::ptr_eq(&self.owner, &ready.owner) {
             return Err("Native ready timeline must belong to this device".into());
@@ -789,7 +806,7 @@ impl ExternalTextureRegistry {
         if image.access.borrow().awaiting_first_acquire() {
             self.poll()?;
         }
-        if image.family != vk::QUEUE_FAMILY_FOREIGN_EXT {
+        if image.producer != Producer::WebGL {
             return Err("Expected GL FOREIGN image".into());
         }
         if !SyncFileWait::ready(ready)? {
@@ -836,7 +853,7 @@ impl ExternalTextureRegistry {
             timeline: image.released.clone(),
             state: RefCell::new(
                 NativeReturn::recording(
-                    if image.family == vk::QUEUE_FAMILY_FOREIGN_EXT {
+                    if image.producer == Producer::WebGL {
                         ReturnKind::Foreign
                     } else {
                         ReturnKind::Vulkan
@@ -878,7 +895,10 @@ impl ExternalTextureRegistry {
         let general = vk::ImageLayout::GENERAL;
         let sampled = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let ignored = vk::QUEUE_FAMILY_IGNORED;
-        let external = image.family;
+        let external = match image.producer {
+            Producer::Vulkan => vk::QUEUE_FAMILY_EXTERNAL,
+            Producer::WebGL | Producer::XRenderCanvas => vk::QUEUE_FAMILY_FOREIGN_EXT,
+        };
         let read = vk::AccessFlags::SHADER_READ;
         let empty = vk::AccessFlags::empty();
         let barriers = if acquire {
@@ -922,7 +942,7 @@ impl ExternalTextureRegistry {
     pub(super) fn can_inline(&self) -> bool {
         self.frame_active.get()
             && self.operations.borrow()[self.ordered.get()..].iter().all(|op| {
-                op.image.family == vk::QUEUE_FAMILY_FOREIGN_EXT
+                op.image.producer == Producer::WebGL
                     && op.image.descriptor().usage == wgt::TextureUses::RESOURCE
             })
     }

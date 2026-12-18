@@ -36,7 +36,7 @@ extern "C" {
     fn wr_xr_cancel(ctx: *mut c_void);
     fn wr_xr_free(ctx: *mut c_void, picture: u64);
     fn wr_xr_drain(ctx: *mut c_void) -> bool;
-    fn wr_xr_draw(ctx: *mut c_void, ops: *const Op, count: usize);
+    fn wr_xr_draw(ctx: *mut c_void, ops: *const Op, count: usize) -> bool;
 }
 
 unsafe extern "C" fn canvas_ready(fd: i32) -> bool {
@@ -300,7 +300,9 @@ impl Presenter {
         if let Some(index) = submission {
             owner.wait_for(index).map_err(|e| e.to_string())?;
         }
-        unsafe { wr_xr_draw(self.ctx, self.ops.as_ptr(), self.ops.len()) };
+        if !unsafe { wr_xr_draw(self.ctx, self.ops.as_ptr(), self.ops.len()) } {
+            return Err("XRender canvas read did not retire".into());
+        }
         self.pending = true;
         if self.log {
             eprintln!("WR XR draw ops={} publish={}", self.ops.len(), submission.is_some());

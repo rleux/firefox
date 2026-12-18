@@ -143,7 +143,8 @@ bool ValidateVulkanImageReturn(const layers::VulkanImageReturnMessage& aReturn,
 
 already_AddRefed<RenderTextureHost> CreateVulkanImageHost(
     const layers::VulkanImagePublication& aImage,
-    std::function<void(layers::VulkanImageReturnMessage&&)>&& aReturn) {
+    std::function<void(layers::VulkanImageReturnMessage&&)>&& aReturn,
+    std::function<bool()>&& aXRenderReady) {
 #if defined(XP_LINUX) && !defined(ANDROID)
   if (!aReturn || !ValidateVulkanImagePublication(aImage)) {
     return nullptr;
@@ -165,6 +166,7 @@ already_AddRefed<RenderTextureHost> CreateVulkanImageHost(
   image.copy_src = aImage.copySrc();
   image.copy_dst = aImage.copyDst();
   image.color_target = aImage.colorTarget();
+  image.foreign_canvas = bool(aXRenderReady);
   WrVulkanTimelineDescriptor ready{};
   ready.fd = aImage.ready().handle()->GetHandle();
   const auto& device = aImage.ready().deviceUUID();
@@ -197,7 +199,7 @@ already_AddRefed<RenderTextureHost> CreateVulkanImageHost(
               callback(std::move(message));
             }));
       },
-      aImage.publicationId());
+      aImage.publicationId(), std::move(aXRenderReady));
   return host.forget();
 #else
   return nullptr;

@@ -59,7 +59,8 @@ bool ValidateVulkanImageReturn(const layers::VulkanImageReturnMessage&,
 // callback; success follows the texture host's loan contract.
 already_AddRefed<RenderTextureHost> CreateVulkanImageHost(
     const layers::VulkanImagePublication&,
-    std::function<void(layers::VulkanImageReturnMessage&&)>&&);
+    std::function<void(layers::VulkanImageReturnMessage&&)>&&,
+    std::function<bool()>&& aXRenderReady = {});
 
 }  // namespace mozilla::wr
 

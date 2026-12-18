@@ -246,7 +246,7 @@ class RemoteTextureOwnerClient final {
       const RemoteTextureId aTextureId, const RemoteTextureOwnerId aOwnerId,
       const VulkanImagePublication& aPublication,
       std::function<void(VulkanImageReturnMessage&&)>&& aReturn,
-      bool aOpaque = false);
+      bool aOpaque, std::function<bool()>&& aXRenderReady);
   bool PushSharedVulkanTexture(RemoteTextureId, RemoteTextureOwnerId,
                                const std::shared_ptr<void>&,
                                const gfx::IntSize&, gfx::SurfaceFormat,

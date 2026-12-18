@@ -1354,6 +1354,12 @@ void WebGPUParent::SwapChainPresent(
           aRemoteTextureId.mId, memory, data->mDesc.size(),
           data->mDesc.format(), info.modifier, info.offset, info.stride, true,
           true, false, timeline);
+      // The return callback below owns the publication until all readers
+      // retire. The optional X11 reader can use its producer timeline directly.
+      std::function<bool()> xrenderReady;
+      if (info.xrender) {
+        xrenderReady = [raw] { return ffi::wgpu_canvas_xrender_ready(raw); };
+      }
       if (info.memory_fd >= 0 && info.ready_fd >= 0 &&
           info.width == uint32_t(data->mDesc.size().width) &&
           info.height == uint32_t(data->mDesc.size().height) &&
@@ -1366,7 +1372,7 @@ void WebGPUParent::SwapChainPresent(
                          " status=%u (discarded, never reused)",
                          aReturn.publicationId(), unsigned(aReturn.status())));
               },
-              data->mIsOpaque)) {
+              data->mIsOpaque, std::move(xrenderReady))) {
         data->mNativePresent = true;
         data->mNativePublicationId = aRemoteTextureId.mId;
         MOZ_LOG(sLogger, LogLevel::Info,

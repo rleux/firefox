@@ -68,6 +68,7 @@ pub struct CanvasExportInfo {
     pub width: u32,
     pub height: u32,
     pub bgra: bool,
+    pub xrender: bool,
     pub ready_value: u64,
     pub modifier: u64,
     pub offset: u64,
@@ -221,7 +222,7 @@ fn allocate(
         return None;
     }
     let allocation: Arc<Allocation> =
-        Arc::from(allocate_image(&device, source.descriptor(), opaque)?);
+        Arc::from(allocate_image(&device, source.descriptor(), opaque, global.xrender)?);
     if !unsafe { wgpu_parent_native_canvas_supported(&allocation.info, opaque) } {
         return None;
     }
@@ -238,6 +239,7 @@ fn allocate_image(
     device: &Arc<wgc::device::Device>,
     desc: &wgt::TextureDescriptor<String, Vec<wgt::TextureFormat>>,
     opaque: bool,
+    xrender: bool,
 ) -> Option<Box<Allocation>> {
     let permit = Permit::new()?;
     if device.check_is_valid().is_err() || !descriptor_supported(desc) {
@@ -345,11 +347,21 @@ fn allocate_image(
         },
         _permit: permit,
     });
+    // Prefer a linear export only for the X11 presenter. The usual modifier
+    // order remains the fallback if this device cannot export it.
+    let xrender = xrender && export.info.bgra
+        && hal.enabled_device_extensions().contains(&ash::ext::queue_family_foreign::NAME);
+    if xrender {
+        if let Some(i) = entries.iter().position(|e| e.drm_format_modifier == 0) {
+            entries[..=i].rotate_right(1);
+        }
+    }
     for entry in entries.iter().filter(|entry| {
         entry.drm_format_modifier_plane_count == 1
             && entry.drm_format_modifier_tiling_features.contains(required)
     }) {
         export.info.modifier = entry.drm_format_modifier;
+        export.info.xrender = xrender && entry.drm_format_modifier == 0;
         // Capability snapshots match identity/format/usage/extent, without importing FDs.
         if !unsafe { wgpu_parent_native_canvas_supported(&export.info, opaque) } {
             continue;
@@ -761,7 +773,11 @@ fn submit(export: &mut Export, producer_queue: &Arc<wgc::device::queue::Queue>) 
                         .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                         .new_layout(vk::ImageLayout::GENERAL)
                         .src_queue_family_index(hal.queue_family_index())
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                        .dst_queue_family_index(if export.info.xrender {
+                            vk::QUEUE_FAMILY_FOREIGN_EXT
+                        } else {
+                            vk::QUEUE_FAMILY_EXTERNAL
+                        })
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                 );
                 encoded = true;
@@ -830,6 +846,26 @@ pub extern "C" fn wgpu_canvas_export(
     Box::into_raw(Box::new(CanvasExport {
         export: Some(export),
     }))
+}
+
+/// The caller holds the immutable publication loan. Only read its timeline;
+/// no queue access or polling of the producer's wgpu device on this thread.
+#[no_mangle]
+pub unsafe extern "C" fn wgpu_canvas_xrender_ready(canvas: &CanvasExport) -> bool {
+    let Some(export) = &canvas.export else { return false };
+    let Some(hal) = (unsafe { export.device.clone().as_hal::<wgc::api::Vulkan>() }) else {
+        return false;
+    };
+    let raw = hal.raw_device();
+    let result = unsafe {
+        if hal.enabled_device_extensions().contains(&khr::timeline_semaphore::NAME) {
+            khr::timeline_semaphore::Device::new(hal.shared_instance().raw_instance(), raw)
+                .get_semaphore_counter_value(export.ready)
+        } else {
+            raw.get_semaphore_counter_value(export.ready)
+        }
+    };
+    result.is_ok_and(|value| value >= export.signal_value)
 }
 
 /// The caller owns this handle and has ended its publication loan, if accepted.

@@ -305,6 +305,8 @@ pub struct Global {
     #[cfg(target_os = "linux")]
     pub(crate) shared: Option<Arc<wgpu_shared::NativeContext>>,
     #[cfg(target_os = "linux")]
+    pub(crate) xrender: bool,
+    #[cfg(target_os = "linux")]
     pub(crate) shared_targets: Mutex<HashMap<id::TextureId, crate::canvas::SharedTarget>>,
     #[cfg(target_os = "linux")]
     canvas_queues: Mutex<HashMap<SwapChainId, id::QueueId>>,
@@ -429,6 +431,8 @@ pub extern "C" fn wgpu_server_new(owner: WebGPUParentPtr, share_requested: bool)
         global,
         #[cfg(target_os = "linux")]
         shared,
+        #[cfg(target_os = "linux")]
+        xrender: !share_requested && static_prefs::pref!("gfx.webrender.vulkan.xrender"),
         #[cfg(target_os = "linux")]
         shared_targets: Mutex::new(HashMap::new()),
         #[cfg(target_os = "linux")]
@@ -743,6 +747,14 @@ fn adapter_request_device(
                 let mut enabled_extensions =
                     hal_adapter.required_device_extensions(sanitized_desc.required_features);
                 enabled_extensions.extend_from_slice(DMABUF_DEVICE_EXTENSIONS);
+                // X11 may read the exported canvas with a different driver.
+                let foreign = ash::ext::queue_family_foreign::NAME;
+                if global.xrender
+                    && hal_adapter.physical_device_capabilities().supports_extension(foreign)
+                    && !enabled_extensions.contains(&foreign)
+                {
+                    enabled_extensions.push(foreign);
+                }
 
                 let mut enabled_phd_features = hal_adapter.physical_device_features(
                     &enabled_extensions,

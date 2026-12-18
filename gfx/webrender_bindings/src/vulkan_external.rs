@@ -33,6 +33,7 @@ pub struct WrVulkanDmaBufDescriptor {
     pub copy_src: bool,
     pub copy_dst: bool,
     pub color_target: bool,
+    pub foreign_canvas: bool,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,7 +819,11 @@ mod enabled {
             .registry
             .device()
             .import_dma_buf(fd(&d.fd)?, image_descriptor(d)?)?;
-        let raw = images.registry.import(allocation)?;
+        let raw = if d.foreign_canvas {
+            images.registry.import_canvas(allocation)?
+        } else {
+            images.registry.import(allocation)?
+        };
         let handle = images.registry.register(&raw, false)?;
         Ok(ImportedImage {
             registry: images.registry.clone(),
