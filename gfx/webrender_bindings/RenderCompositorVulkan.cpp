@@ -543,3 +543,7 @@ LayoutDeviceIntSize RenderCompositorVulkan::GetBufferSize() {
 }
 
 }  // namespace mozilla::wr
+
+#ifdef XP_LINUX
+#  include "VulkanXRender.inc"
+#endif

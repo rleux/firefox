@@ -168,6 +168,25 @@ impl wr::GpuBackend for RenderDevice {
     fn present_result(&self) -> Option<wr::PresentResult> {
         self.surface.as_ref().and_then(|s| s.outcome)
     }
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
+    fn xrender_enabled(&self) -> bool {
+        self.xrender.is_some() && !self.capture_this_frame
+    }
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
+    fn xrender_tile(&mut self, size: DeviceIntSize, filter: TextureFilter) -> Option<wr::Texture> {
+        let xr = self.xrender.as_mut()?;
+        match xr.create(&self.owner, &mut self.textures, size, filter) {
+            Ok(texture) => Some(texture),
+            Err(error) => {
+                if xr.log { eprintln!("WR XR tile fallback: {error}"); }
+                None
+            }
+        }
+    }
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
+    fn xrender_frame(&mut self, ops: &[wr::XRenderOp<'_>]) -> bool {
+        self.queue_xrender(ops)
+    }
     fn tracks_window_damage(&self) -> bool {
         self.surface.as_ref().is_some_and(|surface| surface.uses_buffer_age())
     }
@@ -230,6 +249,12 @@ impl wr::GpuBackend for RenderDevice {
             return Err("Vulkan device was not created for window presentation".into());
         }
         let drained = self.drain();
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        if let Some(xr) = &mut self.xrender {
+            if drained.is_err() || !xr.replace(window.as_ref()) {
+                self.xrender = None;
+            }
+        }
         let result = if window.is_none() {
             self.textures.set_output(None);
             let detached = self.surface.as_mut().unwrap().replace(None, options);
@@ -447,6 +472,10 @@ impl wr::GpuBackend for RenderDevice {
         });
     }
     fn delete_texture(&mut self, mut texture: wr::Texture) {
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        if let Some(xr) = &mut self.xrender {
+            xr.remove(texture.id);
+        }
         self.tiles.forget(texture.id);
         if let Ok(image) = self.textures.borrow_image(&texture) {
             // Recorded draws already prepared their mipmaps. An upload with no

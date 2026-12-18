@@ -41,6 +41,15 @@ pub use self::gl::*;
 pub use self::types::*;
 pub use self::upload::*;
 
+#[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+pub struct XRenderOp<'a> {
+    pub texture: Option<&'a Texture>,
+    pub source: DeviceIntPoint,
+    pub target: DeviceIntRect,
+    pub color: [f32; 4],
+    pub over: bool,
+}
+
 /// The graphics API a device runs on, together with what the backend needs
 /// from the embedder to drive it.
 pub enum GpuBackendConfig {
@@ -156,6 +165,13 @@ pub trait GpuBackend {
     fn present_result(&self) -> Option<PresentResult> { None }
 
     fn tracks_window_damage(&self) -> bool { false }
+
+    #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+    fn xrender_enabled(&self) -> bool { false }
+    #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+    fn xrender_tile(&mut self, _size: DeviceIntSize, _filter: TextureFilter) -> Option<Texture> { None }
+    #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+    fn xrender_frame(&mut self, _ops: &[XRenderOp<'_>]) -> bool { false }
 
     /// Acquire a damage-tracked window buffer and return its age. None means
     /// the unchanged window can keep its last presentation without a swap.

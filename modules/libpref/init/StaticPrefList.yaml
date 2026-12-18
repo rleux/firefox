@@ -8515,6 +8515,13 @@
   mirror: always
   rust: true
 
+# Experimental XRender presentation for Vulkan on X11. Requires a restart.
+- name: gfx.webrender.vulkan.xrender
+  type: bool
+  value: false
+  mirror: once
+  rust: true
+
 # Enable descriptor heaps on the Vulkan WebRender wrapper. Requires a restart.
 - name: gfx.webrender.vulkan.descriptor_heap
   type: bool

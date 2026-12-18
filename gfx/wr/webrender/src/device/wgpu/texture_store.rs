@@ -202,10 +202,6 @@ impl TextureStore {
         {
             return Err("Invalid Vulkan texture kind or dimensions".into());
         }
-        let id = self
-            .last_id
-            .checked_add(1)
-            .ok_or("Vulkan texture identifier space exhausted")?;
         let color = Texture::new(
             &self.owner,
             size.width as u32,
@@ -214,6 +210,19 @@ impl TextureStore {
             filter,
             render_target.is_some(),
         )?;
+        self.insert(target, format, size, filter, render_target, color)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        target: ImageBufferKind,
+        format: ImageFormat,
+        size: DeviceIntSize,
+        filter: TextureFilter,
+        render_target: Option<RenderTargetInfo>,
+        color: Arc<Texture>,
+    ) -> Result<TextureHandle, String> {
+        let id = self.last_id.checked_add(1).ok_or("Vulkan texture identifier space exhausted")?;
         let depth = if render_target.map_or(false, |info| info.has_depth) {
             Some(self.acquire_depth_target(size)?)
         } else {

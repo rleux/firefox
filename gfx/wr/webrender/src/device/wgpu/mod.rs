@@ -68,6 +68,8 @@ pub struct Options {
     pub validation: bool,
     pub shared_webgpu: bool,
     pub descriptor_heap: bool,
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
+    pub xrender: bool,
     #[cfg(test)]
     pub primary_mapping: Option<bool>,
     /// The native window remains owned until detached or the renderer is destroyed.

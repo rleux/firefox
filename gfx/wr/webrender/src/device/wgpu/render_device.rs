@@ -24,6 +24,10 @@ use std::{
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
+#[cfg(all(feature = "gecko", target_os = "linux"))]
+#[path = "xrender.rs"]
+mod xrender;
+
 #[path = "replay.rs"]
 mod replay;
 use replay::Replay;
@@ -480,6 +484,8 @@ pub(in crate::device) struct RenderDevice {
     quad_indices: Arc<core::resource::Buffer>,
     fallback: Arc<Image>,
     surface: Option<super::surface::Surface>,
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
+    xrender: Option<xrender::Presenter>,
     skipped_pass: bool,
     frame: GpuFrameId,
     inside_frame: bool,
@@ -517,6 +523,10 @@ impl RenderDevice {
         #[cfg(test)]
         eprintln!("Core Vulkan adapter: {:?}", owner.info());
         let mut result = Self::new(Arc::new(owner))?;
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        if options.xrender {
+            result.xrender = xrender::Presenter::new(&result.owner, options);
+        }
         result.surface =
             initial.map(|initial| super::surface::Surface::new(&result.owner, initial));
         Ok(result)
@@ -573,6 +583,8 @@ impl RenderDevice {
             quad_indices,
             fallback,
             surface: None,
+            #[cfg(all(feature = "gecko", target_os = "linux"))]
+            xrender: None,
             skipped_pass: false,
             frame: GpuFrameId::new(0),
             inside_frame: false,
@@ -794,8 +806,20 @@ impl RenderDevice {
         }
         self.collect_native_commands()?;
         let mut commands = std::mem::take(&mut self.ordered_commands);
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        // Offscreen warmup draws never access pictures held by XRender.
+        if let (false, Some(xr)) = (self.warming_up, &mut self.xrender) {
+            xr.acquire(&self.owner, &mut commands)?;
+            if present && xr.queued {
+                xr.prepare_release(Self::commands(&self.owner, &mut self.encoder)?);
+            }
+        }
         if let Some(buffer) = self.finish_encoder_for_submit(present && commands.is_empty()) {
             commands.push(buffer);
+        }
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        if let Some(xr) = self.xrender.as_mut().filter(|xr| present && xr.queued) {
+            xr.release(&self.owner, &mut commands)?;
         }
         #[cfg(target_os = "linux")]
         let index = if let Some(native) = &self.external_images {
@@ -905,11 +929,17 @@ impl RenderDevice {
         };
         // A skipped window needs no new queue serial. Offscreen commands
         // and native ownership transfers still require a real submission.
-        let index = if self.window_unchanged && !had_output && !capture && !self.has_recorded_work() {
+        let skip = self.window_unchanged && !had_output && !capture && !self.has_recorded_work();
+        let index = if skip {
             self.submitted
         } else {
             self.submit_inner(true)?
         };
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        if let Some(xr) = self.xrender.as_mut().filter(|xr| xr.queued) {
+            xr.present(&self.owner, (!skip).then_some(index))?;
+            self.surface.as_mut().unwrap().outcome = Some(PresentResult::Presented);
+        }
         if had_output || (capture && self.surface.is_some()) {
             let presented = self
                 .surface

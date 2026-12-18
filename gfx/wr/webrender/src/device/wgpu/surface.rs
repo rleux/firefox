@@ -279,6 +279,19 @@ impl Surface {
         config.width as usize * config.height as usize * 4 * images as usize
     }
 
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
+    pub fn use_xrender(&mut self) -> bool {
+        if self.paused || self.acquired.is_some() || self.outcome.is_some() {
+            return false;
+        }
+        let Some(window) = &self.window else { return false };
+        if self.config.take().is_some() {
+            window.raw.unconfigure();
+        }
+        self.reconfigure = true;
+        true
+    }
+
     pub fn uses_buffer_age(&self) -> bool {
         self.window
             .as_ref()

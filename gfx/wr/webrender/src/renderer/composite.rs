@@ -208,6 +208,80 @@ pub(super) struct LayerCompositorFrameState {
 }
 
 impl Renderer {
+    #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+    fn try_xrender(&mut self, frame: &Frame, size: DeviceIntSize) -> bool {
+        use crate::device::XRenderOp;
+        let state = &frame.composite_state;
+        let viewport = DeviceIntRect::from_size(size);
+        if frame.device_rect != viewport || !frame.debug_items.is_empty()
+            || !state.external_surfaces.is_empty() || self.debug_overlay_state.is_enabled
+            || !self.debug_flags.difference(DebugFlags::TEXTURE_CACHE_DBG_CLEAR_EVICTED).is_empty() {
+            if std::env::var_os("WR_XRENDER_LOG").is_some() {
+                eprintln!("WR XR fallback viewport={:?} dst={:?} external={} flags={:?}",
+                    frame.device_rect, size, state.external_surfaces.len(), self.debug_flags);
+            }
+            return false;
+        }
+        let mut ops = SmallVec::<[XRenderOp<'_>; 24]>::new();
+        ops.push(XRenderOp {
+            texture: None, source: DeviceIntPoint::zero(), target: viewport,
+            color: self.clear_color.premultiplied().to_array(), over: false,
+        });
+        // Draw back to front. The complete plan must be supported before X11 sees any changes.
+        for tile in state.tiles.iter().rev() {
+            let rect = state.get_device_rect(&tile.local_rect, tile.transform_index);
+            let valid = state.get_device_rect(&tile.local_valid_rect, tile.transform_index);
+            let Some(clip) = valid.intersection(&rect)
+                .and_then(|r| r.intersection(&tile.device_clip_rect))
+                .and_then(|r| r.intersection(&viewport.to_f32())) else { continue };
+            if tile.clip_index.is_some() || clip != clip.round() {
+                if std::env::var_os("WR_XRENDER_LOG").is_some() {
+                    eprintln!("WR XR fallback clip={clip:?} rounded={}",tile.clip_index.is_some());
+                }
+                return false;
+            }
+            let target = clip.to_i32();
+            let (texture, color) = match tile.surface {
+                CompositeTileSurface::Texture { surface: ResolvedSurfaceTexture::TextureCache {
+                    texture: ref source @ TextureSource::TextureCache(..)
+                }} => {
+                    let Some((texture, Swizzle::Rgba)) = self.texture_resolver.resolve(source) else { return false };
+                    let scale = state.get_compositor_transform(tile.transform_index).scale;
+                    if scale.x != 1.0 || scale.y != 1.0 || rect.size().to_i32() != texture.get_dimensions() {
+                        return false;
+                    }
+                    (Some(texture), [0.0; 4])
+                }
+                CompositeTileSurface::Color { color } => (None, color.premultiplied().to_array()),
+                _ => return false,
+            };
+            let source = target.min - rect.min.to_i32().to_vector();
+            let over = tile.kind == TileKind::Alpha;
+            if !over && target == viewport { ops.clear(); }
+            // Join vertically adjacent parts of a wrapping texture.
+            if let (Some(t), Some(prev)) = (texture, ops.last_mut()) {
+                if prev.texture.is_some_and(|p| std::ptr::eq(p, t))
+                    && prev.over == over && prev.target.min.x == target.min.x
+                    && prev.target.max.x == target.max.x && prev.source.x == source.x {
+                    let height = t.get_dimensions().height;
+                    if prev.target.max.y == target.min.y
+                        && (prev.source.y + prev.target.height()) % height == source.y {
+                        prev.target.max.y = target.max.y;
+                        continue;
+                    }
+                    if target.max.y == prev.target.min.y
+                        && (source.y + target.height()) % height == prev.source.y {
+                        prev.source = source;
+                        prev.target.min.y = target.min.y;
+                        continue;
+                    }
+                }
+            }
+            ops.push(XRenderOp { texture, source, target, color, over });
+        }
+        self.device.xrender_frame(&ops)
+    }
+
     /// Rasterize any external compositor surfaces that require updating
     fn update_external_native_surfaces(
         &mut self,
@@ -1583,6 +1657,14 @@ impl Renderer {
                     );
                 }
                 CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
+                    #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+                    if self.is_vulkan && self.device.xrender_enabled()
+                        && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
+                        && self.try_xrender(frame, device_size) {
+                        self.window_damage.viewport = None;
+                        self.force_redraw = false;
+                        return;
+                    }
                     let present_mode = if self.device.tracks_window_damage() {
                         let state = &frame.composite_state;
                         let eligible = matches!(self.current_compositor_kind, CompositorKind::Draw { .. })

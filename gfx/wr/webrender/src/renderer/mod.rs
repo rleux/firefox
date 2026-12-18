@@ -2331,6 +2331,15 @@ impl Renderer {
                         // Ensure no PBO is bound when creating the texture storage,
                         // or GL will attempt to read data from there.
                         let mut texture = reused_textures.pop_front().unwrap_or(None).unwrap_or_else(|| {
+                            #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+                            if info.category == TextureCacheCategory::PictureTile
+                                && info.has_depth && info.format == ImageFormat::RGBA8
+                                && info.target == ImageBufferKind::Texture2D {
+                                let size = DeviceIntSize::new(info.width, info.height);
+                                if let Some(texture) = self.device.xrender_tile(size, info.filter) {
+                                    return texture;
+                                }
+                            }
                             self.device.create_texture(
                                 info.target,
                                 info.format,

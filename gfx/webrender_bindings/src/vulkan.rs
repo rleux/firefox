@@ -248,6 +248,8 @@ mod enabled {
             validation: config.validation,
             shared_webgpu: config.shared_webgpu,
             descriptor_heap: config.descriptor_heap,
+            #[cfg(target_os = "linux")]
+            xrender: static_prefs::pref!("gfx.webrender.vulkan.xrender"),
             surface_options: surface_options(config),
             ..Default::default()
         }))

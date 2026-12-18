@@ -308,3 +308,80 @@ mod plane_tests {
         assert!(overflow.validate_plane(u64::MAX).is_err());
     }
 }
+
+#[cfg(feature = "gecko")]
+impl DmaBufImage {
+    pub(in crate::device::wgpu) fn export_picture(
+        owner: &Arc<Device>,
+        size: [u32; 2],
+        usage: wgt::TextureUses,
+    ) -> Result<(Arc<Self>, File, u32), String> {
+        use std::os::fd::FromRawFd;
+        let format = wgt::TextureFormat::Bgra8Unorm;
+        let (vk_format, flags, _) = image_parameters(format, usage)?;
+        let hal = owner.raw_device();
+        let raw = hal.raw_device();
+        let modifiers = [0];
+        let mut modifier = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+            .drm_format_modifiers(&modifiers);
+        let kind = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(kind);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(flags)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut external)
+            .push_next(&mut modifier);
+        let image = unsafe { raw.create_image(&info, None) }
+            .map_err(|e| owner.native_error("Creating XRender picture", e))?;
+        let mut picture = DmaBufImage {
+            owner: owner.clone(),
+            image,
+            memory: vk::DeviceMemory::null(),
+            descriptor: DmaBufImageDescriptor {
+                size, format, usage, modifier: 0, offset: 0, row_pitch: 0,
+                device_uuid: [0;16], driver_uuid: [0;16],
+            },
+        };
+        let req = unsafe { raw.get_image_memory_requirements(image) };
+        let props = unsafe {
+            hal.shared_instance().raw_instance()
+                .get_physical_device_memory_properties(hal.raw_physical_device())
+        };
+        let index = memory_type(req.memory_type_bits, &props)?;
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(kind);
+        picture.memory = unsafe {
+            raw.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(index)
+                    .push_next(&mut dedicated)
+                    .push_next(&mut export),
+                None,
+            )
+        }.map_err(|e| owner.native_error("Allocating XRender picture", e))?;
+        unsafe { raw.bind_image_memory(image, picture.memory, 0) }
+            .map_err(|e| owner.native_error("Binding XRender picture", e))?;
+        let layout = unsafe {
+            raw.get_image_subresource_layout(image,
+                vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT))
+        };
+        if layout.offset != 0 || layout.row_pitch > u16::MAX as u64 || req.size > u32::MAX as u64 {
+            return Err("Picture exceeds DRI3 linear layout limits".into());
+        }
+        picture.descriptor.row_pitch = layout.row_pitch;
+        picture.descriptor.validate_plane(req.size)?;
+        let ext = ash::khr::external_memory_fd::Device::new(hal.shared_instance().raw_instance(), raw);
+        let fd = unsafe {
+            ext.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(picture.memory).handle_type(kind))
+        }.map_err(|e| owner.native_error("Exporting XRender picture", e))?;
+        Ok((Arc::new(picture), unsafe { File::from_raw_fd(fd) }, req.size as u32))
+    }
+}
