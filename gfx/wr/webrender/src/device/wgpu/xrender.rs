@@ -10,7 +10,7 @@ use ash::vk;
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::rc::Rc;
 
 #[repr(C)]
@@ -31,9 +31,16 @@ extern "C" {
     fn wr_xr_close(ctx: *mut c_void);
     fn wr_xr_window(ctx: *mut c_void, display: *mut c_void, window: u64) -> bool;
     fn wr_xr_import(ctx: *mut c_void, fd: i32, bytes: u32, w: u16, h: u16, pitch: u16) -> u64;
+    fn wr_xr_canvas(ctx: *mut c_void, id: u64, channel: u8, width: i32, height: i32,
+                    flip: bool, ready: unsafe extern "C" fn(i32) -> bool) -> u64;
+    fn wr_xr_cancel(ctx: *mut c_void);
     fn wr_xr_free(ctx: *mut c_void, picture: u64);
     fn wr_xr_drain(ctx: *mut c_void) -> bool;
     fn wr_xr_draw(ctx: *mut c_void, ops: *const Op, count: usize);
+}
+
+unsafe extern "C" fn canvas_ready(fd: i32) -> bool {
+    fd >= 0 && super::super::SyncFileWait::ready(unsafe { BorrowedFd::borrow_raw(fd) }).unwrap_or(false)
 }
 
 struct Tile {
@@ -172,7 +179,17 @@ impl Presenter {
         let mut publish = false;
         for tile in self.tiles.values_mut() { tile.needed = false; }
         for op in ops {
-            let picture = if let Some(t) = op.texture {
+            let picture = if let Some((image, size, flip)) = op.canvas {
+                let picture = unsafe {
+                    wr_xr_canvas(self.ctx, image.id.0, image.channel_index, size.width, size.height, flip, canvas_ready)
+                };
+                if self.log {
+                    eprintln!("WR XR canvas id={} size={:?} flip={flip} channel={} picture={picture}",
+                              image.id.0, size, image.channel_index);
+                }
+                if picture == 0 { return None; }
+                picture
+            } else if let Some(t) = op.texture {
                 let tile = self.tiles.get_mut(&t.id)?;
                 tile.needed = true;
                 publish |= !tile.foreign;
@@ -304,8 +321,13 @@ impl Drop for Presenter {
 impl RenderDevice {
     pub(super) fn queue_xrender(&mut self, ops: &[XRenderOp<'_>]) -> bool {
         let Some(xr) = &mut self.xrender else { return false };
-        let Some(new_tiles) = xr.plan(ops) else { return false };
-        if !self.surface.as_mut().is_some_and(|s| s.use_xrender()) { return false; }
+        let surface = &mut self.surface;
+        let Some(new_tiles) = xr.plan(ops).filter(|_| {
+            surface.as_mut().is_some_and(|s| s.use_xrender())
+        }) else {
+            unsafe { wr_xr_cancel(xr.ctx) };
+            return false;
+        };
         // External images are still locked here. Submit only after their
         // releases have joined this frame's native recording.
         xr.queued = true;

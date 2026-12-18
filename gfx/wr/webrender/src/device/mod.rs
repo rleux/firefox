@@ -44,6 +44,7 @@ pub use self::upload::*;
 #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
 pub struct XRenderOp<'a> {
     pub texture: Option<&'a Texture>,
+    pub canvas: Option<(api::ExternalImageData, DeviceIntSize, bool)>,
     pub source: DeviceIntPoint,
     pub target: DeviceIntRect,
     pub color: [f32; 4],
@@ -168,6 +169,8 @@ pub trait GpuBackend {
 
     #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
     fn xrender_enabled(&self) -> bool { false }
+    #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+    fn xrender_queued(&self) -> bool { false }
     #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
     fn xrender_tile(&mut self, _size: DeviceIntSize, _filter: TextureFilter) -> Option<Texture> { None }
     #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]

@@ -6,6 +6,7 @@
 
 #include "GLContext.h"
 #include "base/task.h"
+#include "prthread.h"
 #include "mozilla/Logging.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/gfx/Logging.h"
@@ -326,10 +327,28 @@ RenderedFrameId RendererOGL::UpdateAndRender(
   const bool readbackReady = !mCompositor->UsesBackendPresentation() ||
                              (present && aReadbackBuffer.isSome() &&
                               wr_renderer_prepare_readback(mRenderer));
-  bool rendered = wr_renderer_render(
-      mRenderer, renderSize.width, renderSize.height, bufferAge, aOutStats,
-      &dirtyRects, &didRasterize, &presentResult, &mNativeImagesPending);
-  mCompositor->AfterRender(rendered);
+  auto render = [&] {
+    bool ok = wr_renderer_render(
+        mRenderer, renderSize.width, renderSize.height, bufferAge, aOutStats,
+        &dirtyRects, &didRasterize, &presentResult, &mNativeImagesPending);
+    mCompositor->AfterRender(ok);
+    return ok;
+  };
+  bool rendered = render();
+  // A canvas previously read only by X may need its first Vulkan acquire
+  // for this screenshot. A later refresh cannot fill a synchronous request.
+  if (rendered && mNativeImagesPending && aReadbackBuffer.isSome() &&
+      readbackReady && mCompositor->UsesBackendPresentation()) {
+    const auto deadline = TimeStamp::Now() + TimeDuration::FromMilliseconds(100);
+    do {
+      PR_Sleep(PR_MillisecondsToInterval(1));
+      if (!wr_renderer_prepare_readback(mRenderer)) {
+        break;
+      }
+      dirtyRects.Clear();
+      rendered = render();
+    } while (rendered && mNativeImagesPending && TimeStamp::Now() < deadline);
+  }
   FlushPipelineInfo();
 
   // Track whether any tiles were rasterized for reftest support.

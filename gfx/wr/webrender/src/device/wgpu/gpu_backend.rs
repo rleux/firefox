@@ -173,6 +173,10 @@ impl wr::GpuBackend for RenderDevice {
         self.xrender.is_some() && !self.capture_this_frame
     }
     #[cfg(all(feature = "gecko", target_os = "linux"))]
+    fn xrender_queued(&self) -> bool {
+        self.xrender.as_ref().is_some_and(|xr| xr.queued)
+    }
+    #[cfg(all(feature = "gecko", target_os = "linux"))]
     fn xrender_tile(&mut self, size: DeviceIntSize, filter: TextureFilter) -> Option<wr::Texture> {
         let xr = self.xrender.as_mut()?;
         match xr.create(&self.owner, &mut self.textures, size, filter) {

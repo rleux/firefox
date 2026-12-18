@@ -1805,7 +1805,19 @@ impl Renderer {
             );
         }
 
-        let images_ready = external_image::update_deferred_resolves(
+        // An external image sampled by a WR pass still needs a Vulkan lock.
+        // Plan the entire direct frame before taking any of those locks. A
+        // failed plan leaves every deferred resolve on the ordinary path.
+        #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+        let direct = self.is_vulkan && self.device.xrender_enabled()
+            && !frame.composite_state.external_surfaces.is_empty()
+            && !frame.is_nop()
+            && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
+            && frame.deferred_resolves.iter().all(|r| r.is_composited)
+            && device_size.is_some_and(|size| self.try_xrender(frame, size));
+        #[cfg(not(all(feature = "vulkan", feature = "gecko", target_os = "linux")))]
+        let direct = false;
+        let images_ready = direct || external_image::update_deferred_resolves(
             self.external_image_handler.as_mut(),
             &mut self.texture_resolver.external_images,
             &mut self.gpu_profiler,

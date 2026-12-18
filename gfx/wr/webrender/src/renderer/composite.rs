@@ -209,12 +209,12 @@ pub(super) struct LayerCompositorFrameState {
 
 impl Renderer {
     #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
-    fn try_xrender(&mut self, frame: &Frame, size: DeviceIntSize) -> bool {
+    pub(super) fn try_xrender(&mut self, frame: &Frame, size: DeviceIntSize) -> bool {
         use crate::device::XRenderOp;
         let state = &frame.composite_state;
         let viewport = DeviceIntRect::from_size(size);
         if frame.device_rect != viewport || !frame.debug_items.is_empty()
-            || !state.external_surfaces.is_empty() || self.debug_overlay_state.is_enabled
+            || self.debug_overlay_state.is_enabled
             || !self.debug_flags.difference(DebugFlags::TEXTURE_CACHE_DBG_CLEAR_EVICTED).is_empty() {
             if std::env::var_os("WR_XRENDER_LOG").is_some() {
                 eprintln!("WR XR fallback viewport={:?} dst={:?} external={} flags={:?}",
@@ -224,7 +224,7 @@ impl Renderer {
         }
         let mut ops = SmallVec::<[XRenderOp<'_>; 24]>::new();
         ops.push(XRenderOp {
-            texture: None, source: DeviceIntPoint::zero(), target: viewport,
+            texture: None, canvas: None, source: DeviceIntPoint::zero(), target: viewport,
             color: self.clear_color.premultiplied().to_array(), over: false,
         });
         // Draw back to front. The complete plan must be supported before X11 sees any changes.
@@ -241,7 +241,23 @@ impl Renderer {
                 return false;
             }
             let target = clip.to_i32();
+            let mut canvas = None;
             let (texture, color) = match tile.surface {
+                CompositeTileSurface::ExternalSurface { external_surface_index } => {
+                    let surface = &state.external_surfaces[external_surface_index.0];
+                    let ResolvedExternalSurfaceColorData::Rgb { ref plane, .. } = surface.color_data else {
+                        return false;
+                    };
+                    let TextureSource::External(ext) = plane.texture else { return false };
+                    let resolve = &frame.deferred_resolves[ext.index.0 as usize];
+                    let Some(image) = resolve.image_properties.external_image else { return false };
+                    let transform = state.get_device_transform(tile.transform_index);
+                    if transform.scale.x <= 0.0 || resolve.rendering != ImageRendering::Auto {
+                        return false;
+                    }
+                    canvas = Some((image, rect.size().to_i32(), transform.scale.y < 0.0));
+                    (None, [0.0; 4])
+                }
                 CompositeTileSurface::Texture { surface: ResolvedSurfaceTexture::TextureCache {
                     texture: ref source @ TextureSource::TextureCache(..)
                 }} => {
@@ -277,7 +293,7 @@ impl Renderer {
                     }
                 }
             }
-            ops.push(XRenderOp { texture, source, target, color, over });
+            ops.push(XRenderOp { texture, canvas, source, target, color, over });
         }
         self.device.xrender_frame(&ops)
     }
@@ -1660,7 +1676,9 @@ impl Renderer {
                     #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
                     if self.is_vulkan && self.device.xrender_enabled()
                         && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
-                        && self.try_xrender(frame, device_size) {
+                        && (self.device.xrender_queued()
+                            || (frame.composite_state.external_surfaces.is_empty()
+                                && self.try_xrender(frame, device_size))) {
                         self.window_damage.viewport = None;
                         self.force_redraw = false;
                         return;
