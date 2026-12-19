@@ -1933,8 +1933,10 @@ fn prepare_tiled_picture_surface(
                             if let Some(ring) = ring.as_deref_mut() {
                                 *handle = Some(ring.request(cache));
                                 if ring.log {
-                                    eprintln!("WR ring {:?} band={} slot={} handle={:?}",
-                                        ring.size, tile.tile_offset.y, slot, handle);
+                                    eprintln!("WR ring {:?} band={} slot={} handle={:?} ahead={}",
+                                        ring.size, tile.tile_offset.y, slot, handle,
+                                        !tile.device_tile_rect.intersects(&frame_context.global_screen_device_rect)
+                                            || !tile.device_tile_rect.intersects(&device_clip_rect));
                                 }
                             } else {
                                 cache.picture_textures.update(

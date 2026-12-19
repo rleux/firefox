@@ -70,6 +70,8 @@ pub struct FrameBuilderConfig {
     pub tile_size_override: Option<DeviceIntSize>,
     #[cfg_attr(feature = "replay", serde(default))]
     pub circular_scroll_margin: Option<i32>,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub prepaint_scroll_bands: bool,
     pub max_surface_override: Option<usize>,
     pub max_depth_ids: i32,
     pub max_target_size: i32,

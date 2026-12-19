@@ -32,6 +32,10 @@
 #  include "mozilla/widget/GtkCompositorWidget.h"
 #endif
 
+#if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+static bool RetireXRenderPublication(mozilla::wr::RenderTextureHost* aHost);
+#endif
+
 namespace mozilla::wr {
 
 bool IsVulkanCompositorRequested() {
@@ -276,6 +280,13 @@ WrExternalImage RenderCompositorVulkan::LockExternalImage(
   if (!mReadingNativeSnapshot && mExternalImages) {
     RenderThread::Get()->NativeImages().ConsumeCompleted();
   }
+#if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+  // Snapshots and a different renderer can import a publication outside
+  // the presenting window's normal begin-frame sequence.
+  if (!RetireXRenderPublication(aHost)) {
+    return InvalidToWrExternalImage();
+  }
+#endif
   auto image = aHost->LockVulkan(aChannel, mExternalImages.get());
   if (image.image_type == WrExternalImageType::Pending) {
     RenderThread::Get()->NativeImages().RetrySoon();

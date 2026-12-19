@@ -100,7 +100,7 @@ impl Device {
         .iter()
         .all(|name| hal.enabled_device_extensions().contains(name))
     }
-    pub(super) fn external_semaphore_fd(&self) -> &ash::khr::external_semaphore_fd::Device {
+    pub(in crate::device::wgpu) fn external_semaphore_fd(&self) -> &ash::khr::external_semaphore_fd::Device {
         self.native_cache.semaphore_fd.get_or_init(|| {
             let hal = self.raw_device();
             ash::khr::external_semaphore_fd::Device::new(

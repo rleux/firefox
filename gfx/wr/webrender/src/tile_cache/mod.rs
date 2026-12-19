@@ -847,6 +847,7 @@ struct YuvSurfaceStability {
 // All live bands in its primary column share a single texture. One extra
 // slot covers a viewport starting partway through a band.
 pub(crate) struct ScrollRing {
+    lead: f32,
     pub size: DeviceIntSize,
     pub handle: Option<crate::picture_textures::PictureCacheTextureHandle>,
     pub log: bool,
@@ -854,6 +855,14 @@ pub(crate) struct ScrollRing {
 
 impl ScrollRing {
     const BAND: i32 = 256;
+
+    fn extend(&self, rect: &mut DeviceRect) {
+        if self.lead > 0.0 {
+            rect.max.y += self.lead;
+        } else {
+            rect.min.y += self.lead;
+        }
+    }
 
     fn layout(viewport: DeviceIntSize, margin: i32, limit: i32) -> Option<DeviceIntSize> {
         if viewport.width <= 0 || viewport.height <= 0 ||
@@ -1186,13 +1195,18 @@ impl TileCacheInstance {
             root_spatial_node_index,
         );
         let transform_index = self.transform_index;
-        for sub_slice in &mut self.sub_slices {
+        let mut raster_clip = device_pic_rect;
+        if let Some(ring) = &self.scroll_ring {
+            ring.extend(&mut raster_clip);
+        }
+        for (i, sub_slice) in self.sub_slices.iter_mut().enumerate() {
             for tile in sub_slice.tiles.values_mut() {
                 tile.is_occluded = false;
                 if !tile.is_visible {
                     continue;
                 }
-                match tile.cull(&device_pic_rect, check_occluded_tiles, transform_index, composite_state) {
+                let clip = if i == 0 && tile.tile_offset.x == 0 { &raster_clip } else { &device_pic_rect };
+                match tile.cull(clip, check_occluded_tiles, transform_index, composite_state) {
                     Some(TileCull::Occluded) => {
                         // If this tile has an allocated native surface, free it, since it's completely
                         // occluded. We will need to re-allocate this surface if it becomes visible,
@@ -1684,6 +1698,7 @@ impl TileCacheInstance {
             // existing tiles.
             if ring_changed || desired_tile_size != self.current_tile_size {
                 self.scroll_ring = ring_size.map(|size| ScrollRing {
+                    lead: 0.0,
                     size,
                     handle: None,
                     log: std::env::var_os("WR_CIRCULAR_SCROLL_LOG").is_some(),
@@ -1725,6 +1740,7 @@ impl TileCacheInstance {
             frame_state.composite_state.dirty_rects_are_valid = false;
         }
 
+        let scroll_step = self.raster_to_device.offset.y - raster_to_device.offset.y;
         self.raster_to_device = raster_to_device;
         self.local_to_raster = local_to_raster;
         self.invalidate_all_tiles = surface_scale_changed || frame_context.config.force_invalidation;
@@ -1850,6 +1866,35 @@ impl TileCacheInstance {
             local_to_raster: self.local_to_raster,
         };
 
+        // A ring slot is retained outside the screen, but both the
+        // initial visibility test and the later slice cull normally discard
+        // it. Extend only the raster tests, never the composition clip.
+        if let Some(ring) = &mut self.scroll_ring {
+            ring.lead = 0.0;
+            let margin = frame_context.config.circular_scroll_margin.unwrap_or(0) as f32;
+            if frame_context.config.prepaint_scroll_bands && !ring_changed
+                && !surface_scale_changed && scroll_step.abs() <= margin
+                && scroll_step != 0.0 && !self.local_clip_rect.is_empty()
+            {
+                ring.lead = scroll_step.signum()
+                    * (scroll_step.abs() * 2.0).ceil().min(margin).min(ScrollRing::BAND as f32);
+                ring.extend(&mut ctx.global_screen_device_rect);
+                // Complex clips are culled in raster space during the upcoming
+                // primitive traversal. Include the entering band there too.
+                let surface = &mut frame_state.surfaces[surface_index.0];
+                if surface.culling_rect != RasterRect::max_rect() && surface.device_pixel_scale.0 > 0.0 {
+                    let band = ScrollRing::BAND as f32 / surface.device_pixel_scale.0;
+                    if ring.lead > 0.0 {
+                        surface.culling_rect.max.y += band;
+                    } else {
+                        surface.culling_rect.min.y -= band;
+                    }
+                }
+                if ring.log {
+                    eprintln!("WR ring lead={} step={}", ring.lead, scroll_step);
+                }
+            }
+        }
         self.corners_cache.pre_update();
 
         // Pre-update each tile
@@ -1858,6 +1903,8 @@ impl TileCacheInstance {
                 tile.pre_update(&ctx);
             }
 
+            // Only the primary sub-slice uses the ring.
+            ctx.global_screen_device_rect = frame_context.global_screen_device_rect;
             // The background color can only be applied to the first sub-slice.
             ctx.background_color = None;
         }
@@ -3618,6 +3665,11 @@ impl TileCacheInstance {
             // The backdrop is only relevant for the first sub-slice
             if i == 0 {
                 ctx.backdrop = Some(self.backdrop);
+                if let Some(ring) = &self.scroll_ring {
+                    let lead = ring.lead / self.local_to_raster.scale.y;
+                    ctx.local_clip_rect.min.y += lead.min(0.0);
+                    ctx.local_clip_rect.max.y += lead.max(0.0);
+                }
             }
 
             for compositor_surface in sub_slice.compositor_surfaces.iter_mut().rev() {

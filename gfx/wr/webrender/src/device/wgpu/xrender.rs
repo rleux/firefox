@@ -10,7 +10,7 @@ use ash::vk;
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::rc::Rc;
 
 #[repr(C)]
@@ -34,6 +34,7 @@ extern "C" {
     fn wr_xr_canvas(ctx: *mut c_void, id: u64, channel: u8, width: i32, height: i32,
                     flip: bool, ready: unsafe extern "C" fn(i32) -> bool) -> u64;
     fn wr_xr_cancel(ctx: *mut c_void);
+    fn wr_xr_begin(ctx: *mut c_void) -> bool;
     fn wr_xr_free(ctx: *mut c_void, picture: u64);
     fn wr_xr_drain(ctx: *mut c_void) -> bool;
     fn wr_xr_draw(ctx: *mut c_void, ops: *const Op, count: usize) -> bool;
@@ -52,6 +53,99 @@ struct Tile {
     needed: bool,
 }
 
+// Export the same submission that releases the pictures. X's implicit
+// DMA-BUF reads must see the write fence before any XRender request is sent.
+struct PictureSignal {
+    owner: Arc<Device>,
+    semaphore: vk::Semaphore,
+    last: Option<core::SubmissionIndex>,
+}
+
+impl PictureSignal {
+    fn new(owner: &Arc<Device>) -> Option<Self> {
+        let hal = owner.raw_device();
+        if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1
+            || !hal.enabled_device_extensions().contains(&ash::khr::external_semaphore_fd::NAME)
+        {
+            return None;
+        }
+        let kind = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
+        let mut properties = vk::ExternalSemaphoreProperties::default();
+        unsafe {
+            hal.shared_instance().raw_instance().get_physical_device_external_semaphore_properties(
+                hal.raw_physical_device(),
+                &vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(kind),
+                &mut properties,
+            );
+        }
+        if !properties.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE) {
+            return None;
+        }
+        let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(kind);
+        let semaphore = unsafe {
+            hal.raw_device().create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut export), None,
+            )
+        }.ok()?;
+        Some(Self { owner: owner.clone(), semaphore, last: None })
+    }
+
+    fn submit(&mut self, commands: &[Arc<core::command::CommandBuffer>]) -> Result<core::SubmissionIndex> {
+        let owner = &self.owner;
+        owner.check().map_err(|e| e.to_string())?;
+        // Keep the HAL hook and its consuming submit indivisible, including
+        // on a shared device. Never leave a signal staged on a rejected batch.
+        let (index, unused) = {
+            let _guard = owner.queue_access();
+            let queue = unsafe { owner.queue.clone().as_hal::<hal::api::Vulkan>() }
+                .expect("XRender requires Vulkan");
+            queue.add_signal_semaphore(self.semaphore, None);
+            let result = owner.queue.submit(commands);
+            (result, queue.remove_signal_semaphore(self.semaphore))
+        };
+        if !unused {
+            self.last = index;
+        }
+        owner.check().map_err(|e| e.to_string())?;
+        if unused {
+            return Err("XRender signal was not submitted".into());
+        }
+        index.ok_or_else(|| "No XRender submission index".into())
+    }
+
+    fn publish(&self, tiles: &FastHashMap<u32, Tile>) -> Result<()> {
+        // SYNC_FD export consumes the binary payload and resets the semaphore.
+        let fd = unsafe {
+            self.owner.external_semaphore_fd().get_semaphore_fd(
+                &vk::SemaphoreGetFdInfoKHR::default().semaphore(self.semaphore)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD),
+            )
+        }.map_err(|e| e.to_string())?;
+        if fd == -1 { return Ok(()); } // already signalled
+        let file = unsafe { OwnedFd::from_raw_fd(fd) };
+        // linux/dma-buf.h: DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_SYNC_WRITE.
+        #[repr(C)]
+        struct Import { flags: u32, fd: i32 }
+        const IMPORT: libc::Ioctl = libc::_IOW::<Import>(b'b' as u32, 3);
+        let fence = Import { flags: 2, fd: file.as_raw_fd() };
+        for tile in tiles.values().filter(|t| t.needed) {
+            if unsafe { libc::ioctl(tile.file.as_raw_fd(), IMPORT, &fence) } != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PictureSignal {
+    fn drop(&mut self) {
+        if let Some(index) = self.last {
+            let _ = self.owner.wait_for(index);
+        }
+        unsafe { self.owner.raw_device().raw_device().destroy_semaphore(self.semaphore, None) };
+    }
+}
+
 pub(super) struct Presenter {
     ctx: *mut c_void,
     _display: Rc<dyn HasDisplayHandle>,
@@ -61,6 +155,8 @@ pub(super) struct Presenter {
     max_size: [u32; 2],
     pub(super) queued: bool,
     pending: bool,
+    signal: Option<PictureSignal>,
+    signalled: bool,
     pub(super) log: bool,
 }
 
@@ -75,7 +171,7 @@ fn range() -> vk::ImageSubresourceRange {
 }
 
 impl Presenter {
-    pub(super) fn new(owner: &Device, options: &Options) -> Option<Self> {
+    pub(super) fn new(owner: &Arc<Device>, options: &Options) -> Option<Self> {
         let window = options.window.as_ref()?;
         let RawDisplayHandle::Xlib(d) = window.display_handle().ok()?.as_raw() else { return None };
         let RawWindowHandle::Xlib(w) = window.window_handle().ok()?.as_raw() else { return None };
@@ -88,9 +184,17 @@ impl Presenter {
         let ctx = unsafe { wr_xr_open(d.display?.as_ptr(), w.window as u64) };
         if ctx.is_null() { return None; }
         let log = std::env::var_os("WR_XRENDER_LOG").is_some();
-        if log { eprintln!("WR XR open window={:#x}", w.window); }
+        let signal = PictureSignal::new(owner);
+        if log { eprintln!("WR XR open window={:#x} sync_file={}", w.window, signal.is_some()); }
         Some(Self { ctx, _display: display.clone(), attached: true, tiles: FastHashMap::default(), ops: Vec::new(),
-            max_size: format.max_size(), queued: false, pending: false, log })
+            max_size: format.max_size(), queued: false, pending: false, signal, signalled: false, log })
+    }
+
+    pub(super) fn begin(&self) -> Result<()> {
+        if !unsafe { wr_xr_begin(self.ctx) } {
+            return Err("XRender canvas read did not retire".into());
+        }
+        Ok(())
     }
 
     pub(super) fn replace(&mut self, window: Option<&Rc<dyn SurfaceWindow>>) -> bool {
@@ -291,21 +395,48 @@ impl Presenter {
         );
     }
 
+    pub(super) fn submit_pictures(
+        &mut self,
+        commands: &[Arc<core::command::CommandBuffer>],
+    ) -> Option<Result<core::SubmissionIndex>> {
+        let signal = self.signal.as_mut()?;
+        let index = signal.submit(commands);
+        self.signalled = index.is_ok();
+        Some(index)
+    }
+
     pub(super) fn present(
         &mut self,
         owner: &Device,
         submission: Option<core::SubmissionIndex>,
     ) -> Result<()> {
         self.queued = false;
+        let mut asynchronous = false;
         if let Some(index) = submission {
-            owner.wait_for(index).map_err(|e| e.to_string())?;
+            if std::mem::take(&mut self.signalled) {
+                match self.signal.as_ref().unwrap().publish(&self.tiles) {
+                    Ok(()) => asynchronous = true,
+                    Err(error) => {
+                        // This kernel or exporter cannot attach sync files.
+                        // Finish the batch even if only some FDs were updated.
+                        if self.log { eprintln!("WR XR sync_file fallback: {error}"); }
+                        // The failed export can still have a signal in flight.
+                        // Keep its semaphore alive until the submit retires.
+                        owner.wait_for(index).map_err(|e| e.to_string())?;
+                        self.signal.as_mut().unwrap().last = None;
+                        self.signal = None;
+                    }
+                }
+            } else {
+                owner.wait_for(index).map_err(|e| e.to_string())?;
+            }
         }
         if !unsafe { wr_xr_draw(self.ctx, self.ops.as_ptr(), self.ops.len()) } {
             return Err("XRender canvas read did not retire".into());
         }
         self.pending = true;
         if self.log {
-            eprintln!("WR XR draw ops={} publish={}", self.ops.len(), submission.is_some());
+            eprintln!("WR XR draw ops={} publish={} async={asynchronous}", self.ops.len(), submission.is_some());
         }
         Ok(())
     }

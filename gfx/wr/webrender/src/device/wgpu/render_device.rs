@@ -822,10 +822,19 @@ impl RenderDevice {
             xr.release(&self.owner, &mut commands)?;
         }
         #[cfg(target_os = "linux")]
-        let index = if let Some(native) = &self.external_images {
+        let index = if let Some(native) = self.external_images.as_ref().filter(|n| n.recording_work()) {
+            // Native image batches carry their own wait, signal and return protocol.
             native.submit(&commands)?
         } else {
-            self.owner.submit(&commands).map_err(|e| e.to_string())?
+            #[cfg(feature = "gecko")]
+            let publish = self.xrender.as_mut().filter(|xr| present && xr.queued)
+                .and_then(|xr| xr.submit_pictures(&commands));
+            #[cfg(not(feature = "gecko"))]
+            let publish: Option<Result<core::SubmissionIndex>> = None;
+            match publish {
+                Some(index) => index?,
+                None => self.owner.submit(&commands).map_err(|e| e.to_string())?,
+            }
         };
         #[cfg(not(target_os = "linux"))]
         let index = self.owner.submit(&commands).map_err(|e| e.to_string())?;
@@ -880,6 +889,10 @@ impl RenderDevice {
     pub fn begin_frame(&mut self) -> Result<GpuFrameId> {
         if self.inside_frame {
             return Err("A Vulkan frame is already active".into());
+        }
+        #[cfg(all(feature = "gecko", target_os = "linux"))]
+        if let Some(xr) = &self.xrender {
+            xr.begin()?;
         }
         self.poll()?;
         self.frame = GpuFrameId::new(

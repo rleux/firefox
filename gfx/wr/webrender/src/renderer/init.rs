@@ -601,6 +601,10 @@ pub fn create_webrender_instance(
         background_color: Some(options.clear_color),
         compositor_kind,
         tile_size_override: None,
+        #[cfg(all(feature = "vulkan", feature = "gecko", target_os = "linux"))]
+        prepaint_scroll_bands: vulkan && device.xrender_enabled(),
+        #[cfg(not(all(feature = "vulkan", feature = "gecko", target_os = "linux")))]
+        prepaint_scroll_bands: false,
         circular_scroll_margin: if vulkan {
             options.circular_scroll_margin.map(|m| m.clamp(0, 2048))
         } else {

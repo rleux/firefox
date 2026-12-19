@@ -49,14 +49,112 @@ struct WrXRender {
   XSyncFence fence;
   ImportPixmap import;
   void* library;
-  AutoTArray<CanvasPicture, 8> pictures{};
+  // With the last frame still leased, two active WebGL canvases rotate
+  // through five buffers each. Keep both sets without reimporting on wrap.
+  static constexpr size_t kMaxCanvasPictures = 10;
+  AutoTArray<CanvasPicture, kMaxCanvasPictures> pictures{};
   AutoTArray<CanvasRead, 4> readers{};
   bool drained = false;
+
+  // One published batch per window. Before publication readers holds the
+  // provisional locks instead. Only the RenderThread accesses either state.
+  xcb_get_input_focus_cookie_t completion{};
+  WrXRender* next = nullptr;
+  base::OneShotTimer<WrXRender> idle = base::OneShotTimer<WrXRender>();
+  mozilla::TimeStamp dispatched;
+  bool pending = false;
+  bool failed = false;
+
+  bool Retire();
+  void RetireIdle();
 };
+
+static WrXRender* pendingWindows = nullptr;
+
+bool WrXRender::Retire() {
+  if (!pending) {
+    return !failed;
+  }
+  WrXRender** link = &pendingWindows;
+  while (*link != this) {
+    link = &(*link)->next;
+  }
+  *link = next;
+  next = nullptr;
+  auto* reply = xcb_get_input_focus_reply(XGetXCBConnection(display),
+                                          completion, nullptr);
+  pending = false;
+  drained = reply != nullptr && !failed;
+  free(reply);
+  for (auto& reader : readers) {
+    pollfd pfd{reader.fd, POLLOUT, 0};
+    int result = -1;
+    if (drained) {
+      do {
+        result = poll(&pfd, 1, 2000);
+      } while (result < 0 && errno == EINTR);
+    }
+    const bool retired = result == 1 && pfd.revents == POLLOUT;
+    failed |= !retired;
+    if (reader.surface) {
+      reader.surface->UnlockForeignRGB(!retired);
+    } else {
+      XRenderFreePicture(display, reader.transient);
+    }
+  }
+  readers.Clear();
+  return !failed;
+}
+
+void WrXRender::RetireIdle() {
+  if (!pending) {
+    return;
+  }
+  // An older timer may fire during a newer frame. Don't wait on a new
+  // publication here. The next frame normally retires it before this timer.
+  if ((mozilla::TimeStamp::Now() - dispatched).ToMilliseconds() < 16) {
+    idle.Start(base::TimeDelta::FromMilliseconds(32), this, &WrXRender::RetireIdle);
+    return;
+  }
+  Retire();
+}
 }
 #else
 struct WrXRender {};
 #endif
+
+#if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+static bool RetireXRenderPublication(mozilla::wr::RenderTextureHost* aHost) {
+  if (!pendingWindows) {
+    return true;
+  }
+  const auto id = aHost->VulkanPublicationId();
+  if (!id) {
+    return true;
+  }
+  for (auto* a = pendingWindows; a;) {
+    auto* next = a->next;
+    for (auto& reader : a->readers) {
+      if (!reader.surface && reader.host->VulkanPublicationId() == id) {
+        if (!a->Retire()) {
+          return false;
+        }
+        break;
+      }
+    }
+    a = next;
+  }
+  return true;
+}
+#endif
+
+extern "C" bool wr_xr_begin(WrXRender* a) {
+#if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+  return a->Retire();
+#else
+  return false;
+#endif
+}
 
 extern "C" WrXRender* wr_xr_open(void* aDisplay, uint64_t aWindow) {
 #if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
@@ -94,6 +192,9 @@ extern "C" WrXRender* wr_xr_open(void* aDisplay, uint64_t aWindow) {
 
 extern "C" bool wr_xr_window(WrXRender* a, void* display, uint64_t window) {
 #if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+  if (!a->Retire()) {
+    return false;
+  }
   if (a->destination) {
     XRenderFreePicture(a->display, a->destination);
     a->destination = 0;
@@ -143,6 +244,8 @@ extern "C" void wr_xr_close(WrXRender* a) {
   if (getenv("WR_XRENDER_LOG")) {
     fprintf(stderr, "WR XR close window=%#lx\n", a->window);
   }
+  a->idle.Stop();
+  a->Retire();
   wr_xr_cancel(a);
   for (const auto& entry : a->pictures) {
     XRenderFreePicture(a->display, entry.picture);
@@ -216,7 +319,7 @@ static Picture CanvasSource(WrXRender* a, int fd, uint32_t w, uint32_t h,
       }
     }
   }
-  if (reusable && a->pictures.Length() == 8) {
+  if (reusable && a->pictures.Length() == WrXRender::kMaxCanvasPictures) {
     auto* oldest = std::max_element(a->pictures.Elements(),
         a->pictures.Elements() + a->pictures.Length(),
         [](const auto& x, const auto& y) { return x.age < y.age; });
@@ -321,6 +424,9 @@ extern "C" void wr_xr_free(WrXRender* a, uint64_t picture) {
 
 extern "C" bool wr_xr_drain(WrXRender* a) {
 #if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+  if (!a->Retire()) {
+    return false;
+  }
   if (a->drained) {
     return true;
   }
@@ -367,28 +473,26 @@ extern "C" bool wr_xr_draw(WrXRender* a, const WrXRenderOp* ops, size_t count) {
     XFlush(a->display);
     return true;
   }
-  // XFlush only sends requests. Keep each producer locked until X has
-  // submitted the reads and the reservation fences have retired.
-  a->drained = wr_xr_drain(a);
-  bool ok = a->drained;
-  for (auto& reader : a->readers) {
-    pollfd pfd{reader.fd, POLLOUT, 0};
-    int result = -1;
-    if (a->drained) {
-      do {
-        result = poll(&pfd, 1, 2000);
-      } while (result < 0 && errno == EINTR);
-    }
-    bool retired = result == 1 && pfd.revents == POLLOUT;
-    ok &= retired;
-    if (reader.surface) {
-      reader.surface->UnlockForeignRGB(!retired);
-    } else {
-      XRenderFreePicture(a->display, reader.transient);
-    }
+  // The reply orders the server-side fence before the reservation checks.
+  // Never unlock a producer on XFlush alone. Issue the round trip now and
+  // collect it at the next frame, on explicit reuse, or after idle.
+  auto* d = a->display;
+  a->failed = !XSyncTriggerFence(d, a->fence) ||
+              !XSyncAwaitFence(d, &a->fence, 1) ||
+              !XSyncResetFence(d, a->fence);
+  XFlush(d);
+  auto* c = XGetXCBConnection(d);
+  a->completion = xcb_get_input_focus(c);
+  a->failed |= xcb_flush(c) <= 0;
+  a->pending = true;
+  a->next = pendingWindows;
+  pendingWindows = a;
+  a->dispatched = mozilla::TimeStamp::Now();
+  if (!a->idle.IsRunning()) {
+    a->idle.Start(base::TimeDelta::FromMilliseconds(32), a,
+                  &WrXRender::RetireIdle);
   }
-  a->readers.Clear();
-  return ok;
+  return !a->failed;
 #else
   return false;
 #endif
